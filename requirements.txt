@@ -1,0 +1,6 @@
+python-telegram-bot[job-queue]
+openai
+python-dotenv
+requests
+icalendar
+recurring-ical-events
