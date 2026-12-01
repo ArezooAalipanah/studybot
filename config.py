@@ -62,7 +62,8 @@ class Config:
     food_extra_ids: set[int] = field(default_factory=lambda: _int_set_env("FOOD_EXTRA_IDS"))
 
     # Schedule & external integrations
-    wake_hour: int = field(default_factory=lambda: _int_env("WAKE_HOUR", 6))
+    wake_hour: int = field(default_factory=lambda: _int_env("WAKE_HOUR", 7))
+    wake_minute: int = field(default_factory=lambda: _int_env("WAKE_MINUTE", 30))
     night_hour: int = field(default_factory=lambda: _int_env("NIGHT_HOUR", 21))
     # Day plan pacing: nudge once if a task sits untouched this long; length of a "☕ Break"
     nudge_minutes: int = field(default_factory=lambda: _int_env("NUDGE_MINUTES", 90))

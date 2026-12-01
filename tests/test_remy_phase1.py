@@ -150,9 +150,11 @@ async def run_all_tests() -> None:
         # 5. Behavioral Learning + Energy + Self-Model + Experiments
         await dispatch_tool("log_energy", {"energy": 4, "mood": "focused"}, dm)
         await dispatch_tool("update_self_model", {"section": "peak_hours", "content": "Best deep work 9am-12pm"}, dm)
+        exp_before = len(json.loads(await dispatch_tool("get_behavioral_insights", {"days": 14}, dm))["active_experiments"])
         await dispatch_tool("start_experiment", {"hypothesis": "No email before 11am", "metric": "deep work mins"}, dm)
         ins = json.loads(await dispatch_tool("get_behavioral_insights", {"days": 14}, dm))
-        assert ins["tasks_completed"] >= 1 and ins["avg_energy"] is not None and len(ins["active_experiments"]) == 1, ins
+        # Real agent.db copies may already hold experiments, so check for exactly one more
+        assert ins["tasks_completed"] >= 1 and ins["avg_energy"] is not None and len(ins["active_experiments"]) == exp_before + 1, ins
         print("PASS: Behavioral insights, energy log, self-model, and life experiments")
 
         # 6. Router & Prompt isolation

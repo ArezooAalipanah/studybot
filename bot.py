@@ -1065,7 +1065,8 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not cfg.owner_id:
         return
     now = db.now()
-    if now.hour >= cfg.night_hour or now.hour < cfg.wake_hour or is_rescue_mode_today(db):
+    before_wake = (now.hour, now.minute) < (cfg.wake_hour, cfg.wake_minute)
+    if now.hour >= cfg.night_hour or before_wake or is_rescue_mode_today(db):
         return
     plan = dayplan.sync_with_todos(db, dayplan.get_plan(db))
     if not plan:
@@ -1255,7 +1256,7 @@ def main() -> None:
     jq = app.job_queue
     jq.run_repeating(check_due, interval=60, first=10)
     jq.run_repeating(tick, interval=300, first=30)
-    jq.run_daily(morning_prompt, time=dt.time(cfg.wake_hour, 0, tzinfo=cfg.tz))
+    jq.run_daily(morning_prompt, time=dt.time(cfg.wake_hour, cfg.wake_minute, tzinfo=cfg.tz))
     jq.run_daily(night_review, time=dt.time(cfg.night_hour, 0, tzinfo=cfg.tz))
     jq.run_daily(weekly_review, time=dt.time(max(cfg.night_hour - 3, 0), 0, tzinfo=cfg.tz))
 

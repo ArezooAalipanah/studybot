@@ -57,7 +57,7 @@ async def tap(fb: FakeBot, data: str) -> None:
 async def main() -> None:
     db = B.db
     B.cfg.owner_id = OWNER
-    B.cfg.wake_hour, B.cfg.night_hour = 0, 24  # let tick() run whatever the clock says
+    B.cfg.wake_hour, B.cfg.wake_minute, B.cfg.night_hour = 0, 0, 24  # let tick() run whatever the clock says
     fb = FakeBot()
     jobctx = SimpleNamespace(bot=fb)
     tctx = ToolContext(db=db, cfg=B.cfg, chat_id=OWNER, thread_id=0, user_id=OWNER, user_name="T", bot=fb, mode="dm")
