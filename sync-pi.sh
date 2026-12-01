@@ -83,9 +83,19 @@ case "$ACTION" in
     deploy)
         check_connection
         pull_db
-        echo "Syncing Remy v2 code to $PI_HOST:$REMOTE_DIR (additive only: preserves .env, .venv, agent.db, backups, and any custom Pi files)..."
+        # The bot rewrites its own skills/*.md on the Pi (weekly skill evolution), so those are the Pi's to keep:
+        # back them up here, then only ADD skill files the Pi doesn't have yet — never overwrite existing ones.
+        echo "Backing up the Pi's skills/ (the bot edits these itself)..."
+        rsync -az -e "ssh -i $SSH_KEY -o IdentitiesOnly=yes -o ConnectTimeout=8" \
+            "$PI_HOST:$REMOTE_DIR/skills/" "$BACKUP_DIR/skills_pi_${STAMP}/"
+        rsync -avz --ignore-existing \
+            -e "ssh -i $SSH_KEY -o IdentitiesOnly=yes -o ConnectTimeout=8" \
+            "$SCRIPT_DIR/skills/" "$PI_HOST:$REMOTE_DIR/skills/"
+
+        echo "Syncing Remy v2 code to $PI_HOST:$REMOTE_DIR (additive only: preserves .env, .venv, agent.db, backups, skills, and any custom Pi files)..."
         rsync -avz \
             -e "ssh -i $SSH_KEY -o IdentitiesOnly=yes -o ConnectTimeout=8" \
+            --exclude='skills/' \
             --exclude='.env' \
             --exclude='.venv/' \
             --exclude='.git/' \
