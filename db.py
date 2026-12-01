@@ -226,6 +226,14 @@ CREATE TABLE IF NOT EXISTS french_vocab(
     next_review TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS plan_log(
+    id INTEGER PRIMARY KEY,
+    day TEXT NOT NULL,
+    time TEXT NOT NULL,
+    event TEXT NOT NULL,
+    todo_id INT,
+    text TEXT DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS tcf_mocks(
     id INTEGER PRIMARY KEY,
     day TEXT NOT NULL,

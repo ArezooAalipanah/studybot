@@ -9,6 +9,7 @@ import httpx
 from config import Config
 from db import Database
 from modules.common import B, I, INTS, S, STRS, ToolContext, obj, tool_def
+from modules.dayplan import replace_step
 from modules.learning import behavioral_insights, latest_energy_today
 from modules.projects import habits_state, projects_rows, study_totals
 from modules.rewards import award_xp, savings_goals_data, xp_summary
@@ -455,6 +456,7 @@ async def _handle_break_down_todo(a: dict[str, Any], ctx: ToolContext) -> str:
     eff = int(a.get("effort_min_each", 15))
     now_iso = ctx.db.now_iso()
     created_ids = []
+    new_steps: list[tuple[int, str, int]] = []
     for idx, step in enumerate(a["steps"]):
         cur = ctx.db.execute(
             "INSERT INTO todos(user_id, text, due, priority, area, project, created_at, effort_min, is_mit) "
@@ -472,8 +474,10 @@ async def _handle_break_down_todo(a: dict[str, Any], ctx: ToolContext) -> str:
             ),
         )
         created_ids.append(f"#{cur.lastrowid} {step}")
+        new_steps.append((cur.lastrowid, step, eff))
     ctx.db.execute("UPDATE todos SET done=1, completed_at=? WHERE id=?", (now_iso, a["id"]))
     ctx.db.commit()
+    replace_step(ctx.db, a["id"], new_steps)  # keep today's plan pointing at the new small steps
     return f"Replaced #{a['id']} with {len(created_ids)} tiny steps: " + "; ".join(created_ids)
 
 

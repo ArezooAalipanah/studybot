@@ -21,6 +21,7 @@ from charts import generate_charts
 from config import cfg
 from db import Database
 from llm import LLMClient
+from modules import dayplan
 from modules.common import ToolContext, tg_tag
 from modules.finance import finance_summary_data
 from modules.french import french_status_data
@@ -28,13 +29,11 @@ from modules.goals import income_opportunities_data, life_goals_data, weight_tre
 from modules.learning import behavioral_insights, log_energy_entry
 from modules.planner import (
     complete_todo_ids,
-    fetch_calendar,
     is_rescue_mode_today,
     open_items,
     render_list,
     rollover_overdue_todos,
 )
-from modules.projects import projects_rows
 from modules.rewards import list_rewards_data, savings_goals_data, today_xp, xp_summary
 from modules.skills import load_all_skills
 from modules.videos import pipeline_data, video_studio_stats
@@ -206,36 +205,86 @@ def energy_keyboard() -> InlineKeyboardMarkup:
 
 
 def checkin_keyboard(rows: list[tuple[Any, ...]]) -> InlineKeyboardMarkup:
+    """Compact keyboard for /today: up to 3 quick Done buttons + one utility row."""
     kb: list[list[InlineKeyboardButton]] = []
-    # Quick Done buttons for top 3 open items
-    done_row: list[InlineKeyboardButton] = []
     for r in rows[:3]:
         tid, text = r[0], r[1]
-        short = (text[:18] + "…") if len(text) > 19 else text
-        done_row.append(InlineKeyboardButton(f"✅ #{tid} {short}", callback_data=f"done:{tid}"))
-    if done_row:
-        kb.append(done_row)
-    # If any task has rolled over 2+ times, offer a 1-tap micro-step split button
-    stuck = [r for r in rows if r[6] >= 2]
-    if stuck:
-        sid = stuck[0][0]
-        kb.append([InlineKeyboardButton(f"✂️ Break #{sid} into 10m step", callback_data=f"split:{sid}")])
+        short = (text[:28] + "…") if len(text) > 29 else text
+        kb.append([InlineKeyboardButton(f"✅ {short}", callback_data=f"done:{tid}")])
     kb.append(
         [
-            InlineKeyboardButton("⚡1", callback_data="energy:1"),
-            InlineKeyboardButton("⚡2", callback_data="energy:2"),
-            InlineKeyboardButton("⚡3", callback_data="energy:3"),
-            InlineKeyboardButton("⚡4", callback_data="energy:4"),
-            InlineKeyboardButton("⚡5", callback_data="energy:5"),
-        ]
-    )
-    kb.append(
-        [
-            InlineKeyboardButton("🆘 Rescue Mode", callback_data="rescue:on"),
-            InlineKeyboardButton("📊 Visuals", callback_data="charts:all"),
+            InlineKeyboardButton("⚡ Energy", callback_data="energy:ask"),
+            InlineKeyboardButton("🆘 Rescue", callback_data="rescue:on"),
         ]
     )
     return InlineKeyboardMarkup(kb)
+
+
+# --- Day plan: calibrate in the morning, then hand out one small task at a time ---
+def calibrate_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🚀 Let's go", callback_data="plan:go")],
+            [
+                InlineKeyboardButton("🪶 Lighter", callback_data="plan:lighter"),
+                InlineKeyboardButton("🔥 More", callback_data="plan:more"),
+            ],
+        ]
+    )
+
+
+def task_keyboard(todo_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("✅ Done", callback_data=f"task:done:{todo_id}")],
+            [
+                InlineKeyboardButton("✂️ Smaller", callback_data=f"task:smaller:{todo_id}"),
+                InlineKeyboardButton("⏭ Skip", callback_data=f"task:skip:{todo_id}"),
+                InlineKeyboardButton("☕ Break", callback_data="task:break"),
+            ],
+        ]
+    )
+
+
+def render_task(plan: dict[str, Any], step: dict[str, Any]) -> str:
+    done, total = dayplan.progress(plan)
+    pos = done + 1
+    lines = [f"🎯 Task {pos} of {total} · ~{step['effort']} min", f"**{step['text']}**"]
+    if step.get("why"):
+        lines.append(f"*{step['why']}*")
+    return "\n".join(lines)
+
+
+async def advance_plan(bot: Any, prefix: str = "", resend_current: bool = False) -> bool:
+    """Send the next task if the plan is active and nothing is in progress (or re-send the current one).
+
+    Returns True if it sent something."""
+    plan = dayplan.sync_with_todos(db, dayplan.get_plan(db))
+    on_break = bool(plan.get("resume_at")) and db.now() < dt.datetime.fromisoformat(plan["resume_at"])
+    if not plan or plan["status"] != "active" or on_break or (plan.get("current") and not resend_current):
+        if prefix:
+            await say(bot, cfg.owner_id, prefix)
+        return bool(prefix)
+    step = dayplan.next_step(db)
+    head = f"{prefix}\n\n" if prefix else ""
+    if step:
+        await say(bot, cfg.owner_id, head + render_task(dayplan.get_plan(db), step), reply_markup=task_keyboard(step["id"]))
+        return True
+    done, total = dayplan.progress(dayplan.get_plan(db))
+    dayplan.finish(db)
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("🔥 One more", callback_data="plan:onemore"),
+            InlineKeyboardButton("🏁 Call it a win", callback_data="plan:finish"),
+        ]]
+    )
+    await say(
+        bot,
+        cfg.owner_id,
+        head + f"🏁 Plan complete — {done}/{total} done, +{today_xp(db)} XP today. That's a real day. 💪",
+        reply_markup=kb,
+    )
+    return True
 
 
 def touch_owner() -> None:
@@ -404,6 +453,8 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     # Use fast tier for quick routine logging rooms; smart tier for DM planning/coaching/videos/projects
     tier = "fast" if mode in ("food", "visuals") and not image_bytes else "smart"
+    is_owner_dm = mode == "dm" and chat.id == cfg.owner_id
+    proposed_before = dayplan.get_plan(db).get("proposed_at", "")
 
     try:
         reply = await run_agent(
@@ -413,8 +464,15 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("agent failed")
         reply = f"Sorry, something went wrong ({type(ex).__name__}). Check the log."
 
+    # If this turn (re)drafted today's plan, put the calibration buttons under the reply
+    plan_now = dayplan.get_plan(db)
+    kb = None
+    if is_owner_dm and plan_now.get("status") == "proposed" and plan_now.get("proposed_at", "") != proposed_before:
+        kb = calibrate_keyboard()
     if reply:
-        await send_long(ctx.bot, chat.id, reply, reply_to_message_id=m.id)
+        await send_long(ctx.bot, chat.id, reply, reply_to_message_id=m.id, reply_markup=kb)
+    if is_owner_dm:
+        await advance_plan(ctx.bot)  # sends the next task if one was just finished or the plan just started
 
 
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -430,16 +488,104 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = msg.chat.id if msg else cfg.owner_id
     tid = (msg.message_thread_id or 0) if msg else 0
 
+    if data.startswith("plan:"):
+        action = data.split(":")[1]
+        if msg:
+            await msg.edit_reply_markup(reply_markup=None)
+        if action == "go":
+            plan = dayplan.start(db)
+            if not plan:
+                await q.answer("No plan yet — tell me what today looks like!", show_alert=False)
+                return
+            await q.answer("Let's go 🚀", show_alert=False)
+            await advance_plan(ctx.bot, prefix="🚀 Locked in. One at a time — here's your first:")
+        elif action in ("lighter", "more"):
+            await q.answer("Recalibrating…", show_alert=False)
+            ask = (
+                "fewer and smaller steps (aim for 2-3 steps of 10-15 min) — keep the most important goal"
+                if action == "lighter"
+                else "1-2 more small steps toward a goal that's been neglected lately"
+            )
+            prompt = (
+                f"The owner tapped '{action}' on today's draft plan. Call plan_today again with {ask}. "
+                "Reply with the new numbered list (one short line each) and nothing else."
+            )
+            reply = await run_agent(chat_id, tid, cfg.owner_id, "Owner", prompt, ctx.bot, "dm")
+            if reply:
+                await say(ctx.bot, chat_id, reply, thread_id=tid, reply_markup=calibrate_keyboard())
+        elif action == "onemore":
+            await q.answer("Picking one more…", show_alert=False)
+            prompt = (
+                "The owner finished today's plan and wants ONE more small task. Call plan_today with append=true and "
+                "a single 10-20 min step toward the goal that would benefit most. Reply with one hype line only."
+            )
+            reply = await run_agent(chat_id, tid, cfg.owner_id, "Owner", prompt, ctx.bot, "dm")
+            await advance_plan(ctx.bot, prefix=reply or "")
+        elif action == "finish":
+            await q.answer("Win logged 🏁", show_alert=False)
+            await say(ctx.bot, chat_id, "🏁 Logged. Rest is part of the plan — see you tonight for a 1-minute wrap-up.")
+        return
+
+    if data.startswith("task:"):
+        parts = data.split(":")
+        action = parts[1]
+        todo_id = int(parts[2]) if len(parts) > 2 else 0
+        if msg:
+            await msg.edit_reply_markup(reply_markup=None)
+        if action == "done":
+            res = complete_todo_ids(db, [todo_id])
+            dayplan.mark_done(db, todo_id)
+            if res["completed"]:
+                item = res["completed"][0]
+                done, total = dayplan.progress(dayplan.get_plan(db))
+                note = f"✅ +{item['xp']} XP · {done}/{total} done"
+                if res["leveled_up_areas"]:
+                    note += f" · 🎉 LEVEL UP in {', '.join(res['leveled_up_areas'])}!"
+                await q.answer(f"+{item['xp']} XP!", show_alert=False)
+            else:
+                note = "✅ Already done."
+                await q.answer()
+            await advance_plan(ctx.bot, prefix=note)
+        elif action == "skip":
+            result = dayplan.skip(db, todo_id)
+            await q.answer("Moved to later" if result == "later" else "Dropped for today", show_alert=False)
+            note = "⏭ Parked for later today." if result == "later" else "⏭ Dropped from today — no stress."
+            await advance_plan(ctx.bot, prefix=note)
+        elif action == "smaller":
+            await q.answer("Shrinking it…", show_alert=False)
+            prompt = (
+                f"Todo #{todo_id} (today's current task) feels too big. Use break_down_todo on #{todo_id} to split it "
+                "into 2-3 tiny concrete steps of 5-10 min each. Reply with one encouraging line only — "
+                "the bot sends the first small step right after."
+            )
+            reply = await run_agent(chat_id, tid, cfg.owner_id, "Owner", prompt, ctx.bot, "dm")
+            # If the split didn't happen, the same task comes back with its buttons
+            await advance_plan(ctx.bot, prefix=reply or "", resend_current=True)
+        elif action == "break":
+            at = dayplan.take_break(db, cfg.break_minutes)
+            await q.answer(f"Break until {at}", show_alert=False)
+            await say(ctx.bot, chat_id, f"☕ Break until {at}. I'll bring the task back then.")
+        return
+
+    if data == "energy:ask":
+        await q.answer()
+        await say(ctx.bot, chat_id, "How's your energy right now?", thread_id=tid, reply_markup=energy_keyboard())
+        return
+
     if data.startswith("done:"):
         todo_id = int(data.split(":")[1])
         res = complete_todo_ids(db, [todo_id])
         if res["completed"]:
             item = res["completed"][0]
-            note = f"✅ Done: {item['text']} (+{item['xp']} {item['area']} XP!)"
+            dayplan.mark_done(db, todo_id)
+            note = f"✅ Done: {item['text']} (+{item['xp']} XP)"
             if res["leveled_up_areas"]:
                 note += f" 🎉 LEVEL UP in {', '.join(res['leveled_up_areas'])}!"
             await q.answer(f"+{item['xp']} XP!", show_alert=False)
-            await say(ctx.bot, chat_id, note, thread_id=tid)
+            if chat_id == cfg.owner_id and not tid:
+                await advance_plan(ctx.bot, prefix=note)
+            else:
+                await say(ctx.bot, chat_id, note, thread_id=tid)
         else:
             await q.answer("Already completed!", show_alert=False)
         return
@@ -527,8 +673,14 @@ Talk to me by text, **voice note**, or **photo** (meals, receipts, notes):
 • **Private DM (Daily HQ):** Brain dumps, Top-3 daily priorities, check-ins, Rescue Mode, XP & rewards, weekly reviews.
 • **Private Topics Group:** Create a group with Topics enabled (#Finance, #Videos, #Food, #Projects, #Visuals, #Inbox) and run `/id` inside each topic to link them!
 
+How a day works:
+☀️ Morning: I check your goals, draft 3-5 small steps, and ask how much energy/time you have.
+🎯 Then I hand you ONE task at a time — tap ✅ Done for the next, ✂️ Smaller, ⏭ Skip, or ☕ Break.
+🌙 Night: a 1-minute wrap-up. Everything is logged.
+
 Quick commands:
-/today — Your priorities & open list with 1-tap buttons
+/plan — Today's plan & progress (/plan log for the full log)
+/today — Your open list with 1-tap buttons
 /goals — North Star goals (weight, French B2, income, research, videos)
 /rewards — XP levels, Reward Shop & savings goal countdowns
 /finance — Monthly cashflow, budgets, income pipeline & bills
@@ -577,6 +729,38 @@ async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     banner = "🛟 RESCUE MODE ACTIVE TODAY\n\n" if is_rescue_mode_today(db) else ""
     text = f"{banner}📋 Open today (XP today: +{today_xp(db)}):\n\n{render_list(db, rows)}"
     await update.effective_message.reply_text(text, reply_markup=checkin_keyboard(rows))
+
+
+PLAN_LOG_ICONS = {
+    "plan_proposed": "📝", "plan_appended": "➕", "plan_started": "🚀", "task_given": "🎯", "task_done": "✅",
+    "task_skipped_later": "⏭", "task_skipped_dropped": "🗑", "task_split": "✂️", "break": "☕", "nudge": "👋",
+    "plan_finished": "🏁",
+}
+
+
+async def cmd_plan(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/plan — today's plan + log. With no plan yet, runs the goal check now. `/plan log` shows the full log."""
+    if update.effective_user.id != cfg.owner_id or update.effective_chat.id != cfg.owner_id:
+        return
+    touch_owner()
+    plan = dayplan.sync_with_todos(db, dayplan.get_plan(db))
+    if not plan:
+        await update.effective_message.reply_text("📝 Checking your goals and drafting today…")
+        await morning_prompt(ctx)
+        return
+    done, total = dayplan.progress(plan)
+    mark = {"done": "✅", "given": "🎯", "todo": "▫️", "dropped": "🗑"}
+    lines = [f"📋 Today's plan — {done}/{total} done ({plan['status']})"]
+    for s in plan["steps"]:
+        lines.append(f"{mark.get(s['state'], '▫️')} {s['text']} (~{s['effort']}m)")
+    if ctx.args and ctx.args[0].lower() == "log":
+        lines.append("\nLog:")
+        for t, ev, _, txt in dayplan.log_for_day(db, db.today().isoformat()):
+            lines.append(f"{t} {PLAN_LOG_ICONS.get(ev, '•')} {txt[:60]}")
+    kb = calibrate_keyboard() if plan["status"] == "proposed" else None
+    await update.effective_message.reply_text("\n".join(lines), reply_markup=kb)
+    if plan["status"] == "active":
+        await advance_plan(ctx.bot, resend_current=True)
 
 
 async def cmd_rewards(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -838,89 +1022,113 @@ async def check_due(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         db.commit()
 
 
+MORNING_GOAL_CHECK = (
+    "MORNING GOAL CHECK & PLAN DRAFT. Call get_overview and list_life_goals (and get_day_plan with yesterday's date "
+    "to see what got done). Then:\n"
+    "1) Call plan_today with 3-5 SMALL concrete steps (10-25 min each). Each step moves a life goal forward or handles "
+    "a real deadline/time-specific item; reuse existing todo ids where they fit; give each a short `why`.\n"
+    "2) Write the message (max ~10 short lines):\n"
+    "   • one energetic greeting line\n"
+    "   • '📈 Goals:' 1-3 lines — the goals that matter today, with progress and anything that moved recently\n"
+    "   • today's draft plan as a short numbered list (step + ~minutes)\n"
+    "   • ONE calibration question: how's your energy / how much time do you have today?\n"
+    "Do NOT start the plan — the owner calibrates first with the buttons or a reply."
+)
+
+
 async def morning_prompt(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not cfg.owner_id:
         return
     rollover_overdue_todos(db)
-    parts = [f"Good morning! ☀️ Happy {db.now().strftime('%A')} — it's {cfg.bot_name}."]
-    rows = open_items(db)
-    if rows:
-        parts.append("Still open:\n" + render_list(db, rows))
-    stuck = [r for r in rows if r[6] >= 2]
-    if stuck:
-        parts.append(
-            "🔁 Gently flagging rolled-over items — tap a Split button or tell me to turn one into a 10-min starter:\n"
-            + "\n".join(f"• #{r[0]} {r[1]} (x{r[6]})" for r in stuck[:3])
+    reply = ""
+    try:
+        reply = await run_agent(cfg.owner_id, 0, cfg.owner_id, "System", MORNING_GOAL_CHECK, ctx.bot, "dm")
+    except Exception:
+        log.exception("morning goal check failed; using fallback")
+    if not dayplan.get_plan(db):
+        # Fallback without the LLM: top 3 open items become today's draft plan
+        rows = open_items(db)
+        plan = dayplan.plan_from_open_items(db, cfg.owner_id, rows)
+        steps = "\n".join(f"{i}. {s['text']} (~{s['effort']}m)" for i, s in enumerate(plan.get("steps", []), 1))
+        reply = (
+            f"Good morning! ☀️ Here's a draft for today:\n\n{steps}\n\nHow's your energy — want it lighter or more?"
+            if steps
+            else "Good morning! ☀️ Nothing on the list yet — tell me (text or 🎙 voice) what today should move forward."
         )
-    pr = [p for p in projects_rows(db) if p[2]]
-    if pr:
-        parts.append("Where you left off:\n" + "\n".join(f"• {p[0]}: {p[2]}" for p in pr))
-    goals = savings_goals_data(db)
-    if goals:
-        g = goals[0]
-        parts.append(
-            f"💰 Goal check — {g['name']}: {g['currency']} {g['current']:,.2f}/{g['target']:,.2f} "
-            f"({g['pct']}%, {g['currency']} {g['remaining']:,.2f} left)"
-        )
-    if cfg.ics_url:
-        try:
-            parts.append("Calendar today:\n" + await fetch_calendar(cfg, 1))
-        except Exception:
-            log.exception("calendar failed")
-    parts.append(
-        "Send a text OR 🎙 voice note brain-dump whenever you're up. I'll sort everything and cap your Top 3 Must-Dos "
-        "so today stays realistic!"
-    )
-    await say(ctx.bot, cfg.owner_id, "\n\n".join(parts), reply_markup=checkin_keyboard(rows), is_auto=True)
+    if reply:
+        kb = calibrate_keyboard() if dayplan.get_plan(db).get("status") == "proposed" else None
+        await say(ctx.bot, cfg.owner_id, reply, reply_markup=kb, is_auto=True)
 
 
 async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Every 5 min: 2-hourly check-in once the day started and owner isn't mid-chat."""
+    """Every 5 min: drive today's plan — resume after a break, one nudge per stalled task, one plan reminder."""
     if not cfg.owner_id:
         return
     now = db.now()
-    if db.get_state("day_started") != now.date().isoformat() or now.hour >= cfg.night_hour:
+    if now.hour >= cfg.night_hour or now.hour < cfg.wake_hour or is_rescue_mode_today(db):
         return
-    if is_rescue_mode_today(db):
-        return  # Don't nag during Rescue Mode
-    last_raw = db.get_state("last_checkin")
-    msg_raw = db.get_state("last_owner_msg")
-    if not last_raw or not msg_raw:
+    plan = dayplan.sync_with_todos(db, dayplan.get_plan(db))
+    if not plan:
         return
-    last = dt.datetime.fromisoformat(last_raw)
-    idle = now - dt.datetime.fromisoformat(msg_raw)
-    if now - last < dt.timedelta(hours=cfg.checkin_hours) or idle < dt.timedelta(minutes=20):
+    last_msg_raw = db.get_state("last_owner_msg")
+    idle = now - dt.datetime.fromisoformat(last_msg_raw) if last_msg_raw else dt.timedelta(days=1)
+
+    if plan["status"] == "proposed":
+        # One friendly reminder if the draft has been sitting for 2h without an answer
+        if not plan.get("reminded") and now - dt.datetime.fromisoformat(plan["proposed_at"]) > dt.timedelta(hours=2):
+            plan["reminded"] = True
+            dayplan.save_plan(db, plan)
+            await say(ctx.bot, cfg.owner_id, "👋 Ready to lock in today's plan?", reply_markup=calibrate_keyboard(), is_auto=True)
         return
-    db.set_state("last_checkin", now.isoformat())
-    rows = open_items(db)
-    if rows:
-        await say(
-            ctx.bot,
-            cfg.owner_id,
-            f"⏱ Check-in ({now:%H:%M}) • Today's XP: +{today_xp(db)}\n\n"
-            f"{render_list(db, rows)}\n\nTap a win below, log your energy, or tell me what's next:",
-            reply_markup=checkin_keyboard(rows),
-            is_auto=True,
-        )
+
+    if plan["status"] != "active":
+        return
+
+    # Break finished -> bring the task back (or the next one)
+    if plan.get("resume_at") and now >= dt.datetime.fromisoformat(plan["resume_at"]):
+        plan["resume_at"] = ""
+        plan["nudged"] = False
+        dayplan.save_plan(db, plan)
+        await advance_plan(ctx.bot, prefix="☕ Break's over —", resend_current=True)
+        return
+
+    # One gentle nudge if the current task has been sitting untouched
+    cur = dayplan.current_step(plan)
+    if cur and not plan.get("nudged") and not plan.get("resume_at"):
+        given = dt.datetime.fromisoformat(plan["given_at"])
+        quiet = dt.timedelta(minutes=cfg.nudge_minutes)
+        if now - given > quiet and idle > quiet:
+            plan["nudged"] = True
+            dayplan.save_plan(db, plan)
+            dayplan.log_event(db, "nudge", cur["id"], cur["text"])
+            await say(
+                ctx.bot,
+                cfg.owner_id,
+                f"💪 How's it going with **{cur['text']}**? Even 5 minutes counts.",
+                reply_markup=task_keyboard(cur["id"]),
+                is_auto=True,
+            )
 
 
 async def night_review(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not cfg.owner_id:
         return
+    plan = dayplan.sync_with_todos(db, dayplan.get_plan(db))
     xp_t = today_xp(db)
-    xp_all = xp_summary(db)
-    parts = [
-        f"🌙 Night review • You earned +{xp_t} XP today! (Spendable: {xp_all['spendable_xp']} XP)",
-        f"Still open:\n{render_list(db, open_items(db))}",
-    ]
-    pr = projects_rows(db)
-    if pr:
-        parts.append(
-            "Where did you leave off on each project?\n"
-            + "\n".join(f"• {p[0]}" + (f" (last: {p[2]})" if p[2] else "") for p in pr)
-        )
-    parts.append("Reply (text or voice) with what got done, where you stopped, and tap how your energy felt today:")
-    await say(ctx.bot, cfg.owner_id, "\n\n".join(parts), reply_markup=energy_keyboard(), is_auto=True)
+    if plan:
+        done, total = dayplan.progress(plan)
+        left = [s for s in plan["steps"] if s["state"] in ("todo", "given")]
+        head = f"🌙 Day wrap: {done}/{total} plan tasks done · +{xp_t} XP"
+        if done and done == total:
+            head += " · clean sweep! 🔥"
+        lines = [head]
+        if left:
+            lines.append(f"{len(left)} step(s) roll into tomorrow's draft.")
+        dayplan.finish(db)
+    else:
+        lines = [f"🌙 Day wrap: +{xp_t} XP today."]
+    lines.append("\nOne win from today + where did you leave off? (text or 🎙) — then tap your energy:")
+    await say(ctx.bot, cfg.owner_id, "\n".join(lines), reply_markup=energy_keyboard(), is_auto=True)
 
 
 async def proactive(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, thread_id: int, mode: str, prompt: str) -> None:
@@ -1028,6 +1236,7 @@ def main() -> None:
     app.add_handler(CommandHandler("setup_hq", cmd_setup_hq))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("today", cmd_today))
+    app.add_handler(CommandHandler("plan", cmd_plan))
     app.add_handler(CommandHandler("goals", cmd_goals))
     app.add_handler(CommandHandler("rewards", cmd_rewards))
     app.add_handler(CommandHandler("finance", cmd_finance))
@@ -1050,24 +1259,22 @@ def main() -> None:
     jq.run_daily(night_review, time=dt.time(cfg.night_hour, 0, tzinfo=cfg.tz))
     jq.run_daily(weekly_review, time=dt.time(max(cfg.night_hour - 3, 0), 0, tzinfo=cfg.tz))
 
-    jq.run_daily(
-        food_prompt(
-            "Morning food check: warmly ask what they plan to eat today (call food_today first; mention goals and anything already logged)."
-        ),
-        time=dt.time(9, 30, tzinfo=cfg.tz),
-    )
-    jq.run_daily(
-        food_prompt(
-            "Midday food check: call food_today. Ask what they've eaten so far if little is logged, otherwise show the total and ask what's planned for lunch/dinner."
-        ),
-        time=dt.time(14, 0, tzinfo=cfg.tz),
-    )
-    jq.run_daily(
-        food_prompt(
-            "Evening food check: call food_today, ask what dinner/snacks were or will be, and show calories and protein remaining."
-        ),
-        time=dt.time(20, 0, tzinfo=cfg.tz),
-    )
+    for hhmm in cfg.food_check_times:
+        try:
+            hh, mm = (int(x) for x in hhmm.split(":"))
+        except ValueError:
+            log.warning("Ignoring bad FOOD_CHECK_TIMES entry %r", hhmm)
+            continue
+        if hh < 11:
+            p = "Morning food check: call food_today, then ask in ONE short line what they plan to eat today."
+        elif hh < 17:
+            p = "Midday food check: call food_today, then in 1-2 lines ask what they've eaten so far (or show the total)."
+        else:
+            p = (
+                "Evening food check: call food_today. In 2-3 lines ask what they ate today that isn't logged yet, "
+                "and show calories/protein left vs goals."
+            )
+        jq.run_daily(food_prompt(p), time=dt.time(hh, mm, tzinfo=cfg.tz))
     jq.run_daily(daily_french_drill, time=dt.time(18, 30, tzinfo=cfg.tz))
 
     hq_gid, _, _ = _hq_state()

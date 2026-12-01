@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from typing import Any, Awaitable, Callable
 
-from modules import bookgroup, finance, food, french, goals, learning, planner, projects, rewards, skills, videos
+from modules import bookgroup, dayplan, finance, food, french, goals, learning, planner, projects, rewards, skills, videos
 from modules.common import ToolContext
 
 HandlerFn = Callable[[dict[str, Any], ToolContext], Awaitable[str]]
 
-ALL_MODULES = (bookgroup, planner, projects, rewards, learning, food, finance, videos, skills, goals, french)
+ALL_MODULES = (bookgroup, planner, dayplan, projects, rewards, learning, food, finance, videos, skills, goals, french)
 
 TOOL_DEFS: dict[str, dict[str, Any]] = {}
 TOOL_ORDER: list[str] = []

@@ -64,7 +64,13 @@ class Config:
     # Schedule & external integrations
     wake_hour: int = field(default_factory=lambda: _int_env("WAKE_HOUR", 6))
     night_hour: int = field(default_factory=lambda: _int_env("NIGHT_HOUR", 21))
-    checkin_hours: float = field(default_factory=lambda: float(os.environ.get("CHECKIN_HOURS", "2")))
+    # Day plan pacing: nudge once if a task sits untouched this long; length of a "☕ Break"
+    nudge_minutes: int = field(default_factory=lambda: _int_env("NUDGE_MINUTES", 90))
+    break_minutes: int = field(default_factory=lambda: _int_env("BREAK_MINUTES", 20))
+    # Comma-separated HH:MM times for food check-ins (empty = off). e.g. "09:30,14:00,20:00"
+    food_check_times: list[str] = field(
+        default_factory=lambda: [t.strip() for t in os.environ.get("FOOD_CHECK_TIMES", "20:00").split(",") if t.strip()]
+    )
     ics_url: str = field(default_factory=lambda: os.environ.get("CALENDAR_ICS_URL", "").strip())
     usda_key: str = field(default_factory=lambda: os.environ.get("USDA_API_KEY", "DEMO_KEY").strip())
     google_sa_file: str = field(
