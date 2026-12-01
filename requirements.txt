@@ -1,6 +1,7 @@
 python-telegram-bot[job-queue]
 openai
 python-dotenv
-requests
+httpx
 icalendar
 recurring-ical-events
+matplotlib

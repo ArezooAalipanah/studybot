@@ -1,664 +1,829 @@
-import os, json, html, logging, sqlite3, datetime as dt, urllib.request, urllib.parse
-import xml.etree.ElementTree as ET
-from zoneinfo import ZoneInfo
+from __future__ import annotations
 
-from openai import AsyncOpenAI
-from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, MessageHandler, CommandHandler, ContextTypes, filters
+import datetime as dt
+import html
+import io
+import logging
+import re
+from typing import Any
 
-load_dotenv()
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from charts import generate_charts
+from config import cfg
+from db import Database
+from llm import LLMClient
+from modules.common import ToolContext, tg_tag
+from modules.finance import finance_summary_data
+from modules.french import french_status_data
+from modules.goals import income_opportunities_data, life_goals_data, weight_trend_data
+from modules.learning import behavioral_insights, log_energy_entry
+from modules.planner import (
+    complete_todo_ids,
+    fetch_calendar,
+    is_rescue_mode_today,
+    open_items,
+    render_list,
+    rollover_overdue_todos,
+)
+from modules.projects import projects_rows
+from modules.rewards import list_rewards_data, savings_goals_data, today_xp, xp_summary
+from modules.skills import load_all_skills
+from modules.videos import pipeline_data, video_studio_stats
+from router import build_system_prompt, dispatch_tool, tools_for_mode
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)  # its request URLs contain the bot token
-log = logging.getLogger("studybot")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("remy")
 
-MODEL = os.environ.get("MODEL", "gpt-4o")
-BOT_NAME = os.environ.get("BOT_NAME", "Emmy")
-TZ = ZoneInfo(os.environ.get("TIMEZONE", "America/Toronto"))
-OWNER_ID = int(os.environ["OWNER_ID"])  # only this Telegram user may use private chat
-GROUP_IDS = {int(x) for x in os.environ.get("GROUP_IDS", "").split(",") if x.strip()}  # allowed groups
-ADMIN_IDS = {OWNER_ID}
-ICS_URL = os.environ.get("CALENDAR_ICS_URL", "")  # Google Calendar secret iCal address (read-only)
-WAKE_HOUR = int(os.environ.get("WAKE_HOUR", "6"))  # morning brain-dump message
-NIGHT_HOUR = int(os.environ.get("NIGHT_HOUR", "21"))  # night review; check-ins stop before this
-CHECKIN_HOURS = float(os.environ.get("CHECKIN_HOURS", "2"))
-FOOD_CHAT_ID = int(os.environ.get("FOOD_CHAT_ID") or 0)  # separate chat/thread for food tracking
-FOOD_THREAD_ID = int(os.environ.get("FOOD_THREAD_ID") or 0)  # optional topic inside that chat
-FOOD_EXTRA_IDS = {int(x) for x in os.environ.get("FOOD_EXTRA_IDS", "").split(",") if x.strip()}  # e.g. your other account
-USDA_KEY = os.environ.get("USDA_API_KEY", "DEMO_KEY")
-client = AsyncOpenAI()
+db = Database(cfg.db_path, cfg.tz)
+llm = LLMClient(cfg)
 
-db = sqlite3.connect("agent.db", check_same_thread=False)
-db.executescript("""
-CREATE TABLE IF NOT EXISTS members(chat_id INT, user_id INT, name TEXT, page INT DEFAULT 0,
-                                   PRIMARY KEY(chat_id, user_id));
-CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY, chat_id INT, user_id INT,
-                                     text TEXT, due TEXT, done INT DEFAULT 0, mention_all INT DEFAULT 0,
-                                     repeat TEXT DEFAULT '');
-CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY, user_id INT, text TEXT, done INT DEFAULT 0);
-CREATE TABLE IF NOT EXISTS book(chat_id INT PRIMARY KEY, title TEXT, total_pages INT);
-CREATE TABLE IF NOT EXISTS memory(id INTEGER PRIMARY KEY, fact TEXT);
-CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created TEXT);
-CREATE TABLE IF NOT EXISTS habits(id INTEGER PRIMARY KEY, name TEXT, active INT DEFAULT 1);
-CREATE TABLE IF NOT EXISTS habit_log(habit_id INT, day TEXT, PRIMARY KEY(habit_id, day));
-CREATE TABLE IF NOT EXISTS study_log(id INTEGER PRIMARY KEY, topic TEXT, minutes INT, day TEXT);
-CREATE TABLE IF NOT EXISTS chat_history(id INTEGER PRIMARY KEY, chat_id INT, role TEXT, content TEXT);
-CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT, area TEXT DEFAULT '', status TEXT DEFAULT '',
-                                    updated TEXT, active INT DEFAULT 1);
-CREATE TABLE IF NOT EXISTS food_log(id INTEGER PRIMARY KEY, day TEXT, time TEXT, meal TEXT, description TEXT,
-                                    kcal REAL, protein REAL, carbs REAL, fat REAL);
-""")
-for _col, _ddl in (("due", "TEXT DEFAULT ''"), ("priority", "INT DEFAULT 2"),  # migrate older todos table
-                   ("area", "TEXT DEFAULT ''"), ("project", "TEXT DEFAULT ''")):
-    if _col not in [r[1] for r in db.execute("PRAGMA table_info(todos)")]:
-        db.execute(f"ALTER TABLE todos ADD COLUMN {_col} {_ddl}")
-db.commit()
-
-
-def get_state(key, default=""):
-    r = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
-    return r[0] if r else default
-
-
-def set_state(key, value):
-    db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, value)); db.commit()
-
-
-OBJ = lambda props, req=(): {"type": "object", "properties": props, "required": list(req)}
-S, I, N = {"type": "string"}, {"type": "integer"}, {"type": "number"}
-STRS = {"type": "array", "items": S}
-
-TOOLS = [
-    # --- book group ---
-    {"name": "save_progress", "description": "Save the book page of the user who is talking (group).",
-     "input_schema": OBJ({"page": I}, ["page"])},
-    {"name": "set_book", "description": "Set the group's current book (admin only).",
-     "input_schema": OBJ({"title": S, "total_pages": I}, ["title"])},
-    {"name": "get_group_status", "description": "Every group member's current page and the book info.",
-     "input_schema": OBJ({})},
-    {"name": "mention_members", "description": "Post a message in the group tagging all members or only the named ones (admin only).",
-     "input_schema": OBJ({"message": S, "names": STRS}, ["message"])},
-    {"name": "create_poll", "description": "Create a poll in the chat, e.g. to pick a meeting time.",
-     "input_schema": OBJ({"question": S, "options": STRS}, ["question", "options"])},
-    # --- reminders ---
-    {"name": "set_reminder", "description": "Schedule a reminder. due_local is local ISO time e.g. 2026-10-08T18:00. "
-     "repeat: '', 'daily', 'weekly'. mention_all tags the whole group (admin only).",
-     "input_schema": OBJ({"text": S, "due_local": S, "repeat": {"type": "string", "enum": ["", "daily", "weekly"]},
-                          "mention_all": {"type": "boolean"}}, ["text", "due_local"])},
-    {"name": "list_reminders", "description": "List pending reminders in this chat.", "input_schema": OBJ({})},
-    {"name": "cancel_reminder", "description": "Cancel a reminder by id.", "input_schema": OBJ({"id": I}, ["id"])},
-    {"name": "snooze_reminder", "description": "Push a pending reminder later by N minutes.",
-     "input_schema": OBJ({"id": I, "minutes": I}, ["id", "minutes"])},
-    # --- personal organiser ---
-    {"name": "get_overview", "description": "One-shot snapshot for planning: overdue/today/upcoming/undated todos, "
-     "reminders in the next 24h, today's calendar, habits with streaks, project statuses, study minutes this week.",
-     "input_schema": OBJ({})},
-    {"name": "add_items", "description": "Save many todos/events at once (use for brain dumps). Each item: text, area (one of the "
-     "owner's life areas), project (optional), due_local (YYYY-MM-DD or YYYY-MM-DDTHH:MM for time-specific things), "
-     "priority 1=high 2=normal 3=low, remind_at (local ISO datetime; also schedules a reminder).",
-     "input_schema": OBJ({"items": {"type": "array", "items": OBJ({
-         "text": S, "area": S, "project": S, "due_local": S, "priority": I, "remind_at": S}, ["text"])}}, ["items"])},
-    {"name": "list_todos", "description": "List all open todos (with ids), including future-dated ones.", "input_schema": OBJ({})},
-    {"name": "complete_todos", "description": "Mark todos done by id (one or many).",
-     "input_schema": OBJ({"ids": {"type": "array", "items": I}}, ["ids"])},
-    {"name": "edit_todo", "description": "Change a todo's text, area, project, due date ('' clears) or priority.",
-     "input_schema": OBJ({"id": I, "text": S, "area": S, "project": S, "due_local": S, "priority": I}, ["id"])},
-    {"name": "set_areas", "description": "Set the owner's main life areas (e.g. Research, Work, Health, Home, Social). "
-     "Replaces the list.", "input_schema": OBJ({"areas": STRS}, ["areas"])},
-    {"name": "set_project", "description": "Create/update a project: its area and 'where I left off' status. "
-     "active=false archives it.", "input_schema": OBJ({"name": S, "area": S, "status": S, "active": {"type": "boolean"}}, ["name"])},
-    {"name": "list_projects", "description": "Active projects with area, last status and when updated.", "input_schema": OBJ({})},
-    {"name": "remember", "description": "Store a durable fact about the owner (goals, courses, preferences, routines, "
-     "people, diet) so it is known in every future conversation.", "input_schema": OBJ({"fact": S}, ["fact"])},
-    {"name": "list_memory", "description": "List stored facts with ids.", "input_schema": OBJ({})},
-    {"name": "forget", "description": "Delete a stored fact by id.", "input_schema": OBJ({"id": I}, ["id"])},
-    {"name": "save_note", "description": "Save a note, idea or snippet for later.", "input_schema": OBJ({"text": S}, ["text"])},
-    {"name": "search_notes", "description": "Search saved notes by keyword (empty query = latest 10).",
-     "input_schema": OBJ({"query": S})},
-    {"name": "add_habit", "description": "Start tracking a daily habit.", "input_schema": OBJ({"name": S}, ["name"])},
-    {"name": "remove_habit", "description": "Stop tracking a habit.", "input_schema": OBJ({"name": S}, ["name"])},
-    {"name": "log_habit", "description": "Mark a habit done today (or on day YYYY-MM-DD). Returns the streak.",
-     "input_schema": OBJ({"name": S, "day": S}, ["name"])},
-    {"name": "habit_status", "description": "All habits with current streak and whether done today.",
-     "input_schema": OBJ({})},
-    {"name": "log_study", "description": "Log a study session: topic and minutes.",
-     "input_schema": OBJ({"topic": S, "minutes": I}, ["topic", "minutes"])},
-    {"name": "study_summary", "description": "Minutes studied per topic over the last N days (default 7).",
-     "input_schema": OBJ({"days": I})},
-    {"name": "get_calendar", "description": "Read the owner's calendar (read-only) for the next N days.",
-     "input_schema": OBJ({"days": I})},
-    {"name": "search_arxiv", "description": "Search arXiv papers. Returns titles, authors, dates, links, abstracts.",
-     "input_schema": OBJ({"query": S, "max_results": I}, ["query"])},
-    # --- food ---
-    {"name": "lookup_nutrition", "description": "Look up real nutrition data (USDA) for a food. Values are PER 100 g: "
-     "kcal, protein_g, carbs_g, fat_g. Scale by the portion in grams yourself. Set branded=true for packaged "
-     "products/brands.", "input_schema": OBJ({"query": S, "branded": {"type": "boolean"}}, ["query"])},
-    {"name": "log_food", "description": "Record something eaten/drunk with its total calories and macros for the portion.",
-     "input_schema": OBJ({"description": S, "meal": {"type": "string", "enum": ["breakfast", "lunch", "dinner", "snack"]},
-                          "calories": N, "protein_g": N, "carbs_g": N, "fat_g": N, "day": S}, ["description", "calories"])},
-    {"name": "delete_food", "description": "Delete a food log entry by id.", "input_schema": OBJ({"id": I}, ["id"])},
-    {"name": "food_today", "description": "Entries, totals and remaining vs goals for a day (default today).",
-     "input_schema": OBJ({"day": S})},
-    {"name": "set_food_goals", "description": "Set daily goals (calories, optional protein_g).",
-     "input_schema": OBJ({"calories": N, "protein_g": N}, ["calories"])},
-    {"name": "food_history", "description": "Daily calorie/protein totals for the last N days (default 7).",
-     "input_schema": OBJ({"days": I})},
+HQ_DEFAULT_TOPICS: list[tuple[str, str, str]] = [
+    ("finance", "💰 Finance", "Welcome to #Finance! Log expenses/receipts, track budgets, skipped-spend wins ('skipped $6 coffee'), savings goals, and income opportunities."),
+    ("videos", "🎬 Videos", "Welcome to #Videos! Drop ideas, walk through scripts beat-by-beat (text or voice), export .md scripts, or link a Google Doc."),
+    ("french", "🇫🇷 French", "Bienvenue dans #French! Send text or voice notes for instant TCF B2 grading, spaced-repetition vocab, and daily drills."),
+    ("food", "🥗 Food & Health", "Welcome to #Food & Health! Send meals or food photos for calories/macros, and log weigh-ins for your rolling trend."),
+    ("projects", "🔬 Projects", "Welcome to #Projects! Track Knowledge Graph & AI research checkpoints ('where I left off'), study sessions, and arXiv papers."),
+    ("visuals", "📊 Visuals", "Welcome to #Visuals! Your clean chart-only feed for XP balance, savings goals, budgets, weight trend, habits, and French progress."),
+    ("inbox", "📧 Inbox", "Welcome to #Inbox! Forward or paste emails here for summaries, extracted deadlines, and draft replies."),
 ]
-TOOL_DEFS = {t["name"]: {"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                                         "parameters": t["input_schema"]}} for t in TOOLS}
-
-GROUP_T = {"save_progress", "set_book", "get_group_status", "mention_members", "create_poll", "set_reminder",
-           "list_reminders", "cancel_reminder", "snooze_reminder", "search_arxiv"}
-FOOD_T = {"lookup_nutrition", "log_food", "delete_food", "food_today", "set_food_goals", "food_history",
-          "remember", "list_memory", "forget"}
-PRIVATE_T = {"set_reminder", "list_reminders", "cancel_reminder", "snooze_reminder", "get_overview", "add_items",
-             "list_todos", "complete_todos", "edit_todo", "set_areas", "set_project", "list_projects", "remember",
-             "list_memory", "forget", "save_note", "search_notes", "add_habit", "remove_habit", "log_habit",
-             "habit_status", "log_study", "study_summary", "get_calendar", "search_arxiv", "create_poll"}
-if not FOOD_CHAT_ID:
-    PRIVATE_T |= FOOD_T  # no dedicated food chat configured: handle food in private chat
-TOOLSETS = {"group": GROUP_T, "private": PRIVATE_T, "food": FOOD_T}
-ADMIN_ONLY = {"set_book", "mention_members"}
 
 
-def tag(uid, name): return f'<a href="tg://user?id={uid}">{html.escape(name)}</a>'
+def _hq_state() -> tuple[int, dict[int, str], dict[str, int]]:
+    """Return (hq_group_id, {thread_id: mode}, {mode: thread_id}) merging DB /setup_hq with .env."""
+    saved = db.get_json_state("hq_config", {})
+    gid = int(saved.get("group_id") or cfg.hq_group_id or 0)
+    mode_to_tid: dict[str, int] = {}
+    for tid, mode in cfg.topic_map().items():
+        mode_to_tid[mode] = tid
+    for mode, tid in (saved.get("topics") or {}).items():
+        if tid:
+            mode_to_tid[str(mode)] = int(tid)
+    tid_to_mode = {tid: mode for mode, tid in mode_to_tid.items() if tid}
+    return gid, tid_to_mode, mode_to_tid
 
 
-def today(): return dt.datetime.now(TZ).date()
+def _visuals_target() -> tuple[int, int]:
+    gid, _, m2t = _hq_state()
+    if gid and m2t.get("visuals"):
+        return (gid, m2t["visuals"])
+    return cfg.effective_visuals_target
 
 
-def fetch_calendar(days):
-    import requests, icalendar, recurring_ical_events
-    if not ICS_URL:
-        return "Calendar not configured (CALENDAR_ICS_URL missing)."
-    cal = icalendar.Calendar.from_ical(requests.get(ICS_URL, timeout=20).content)
-    start = dt.datetime.now(TZ)
-    evs = recurring_ical_events.of(cal).between(start, start + dt.timedelta(days=days))
-    out = []
-    for e in evs:
-        s = e["DTSTART"].dt
-        if isinstance(s, dt.datetime):
-            s = s.astimezone(TZ).strftime("%a %b %d %H:%M")
-        else:
-            s = s.strftime("%a %b %d (all day)")
-        out.append((s, str(e.get("SUMMARY", "(no title)"))))
-    return json.dumps(sorted(out)) if out else "No events."
+def _food_target() -> tuple[int, int]:
+    gid, _, m2t = _hq_state()
+    if gid and m2t.get("food"):
+        return (gid, m2t["food"])
+    return cfg.effective_food_target
 
 
-def fetch_arxiv(query, n):
-    url = "http://export.arxiv.org/api/query?" + urllib.parse.urlencode(
-        {"search_query": f"all:{query}", "max_results": n, "sortBy": "submittedDate", "sortOrder": "descending"})
-    ns = {"a": "http://www.w3.org/2005/Atom"}
-    root = ET.fromstring(urllib.request.urlopen(url, timeout=20).read())
-    res = []
-    for e in root.findall("a:entry", ns):
-        g = lambda t: " ".join((e.findtext(f"a:{t}", "", ns)).split())
-        res.append({"title": g("title"), "published": g("published")[:10], "link": g("id"),
-                    "authors": [a.findtext("a:name", "", ns) for a in e.findall("a:author", ns)][:4],
-                    "abstract": g("summary")[:500]})
-    return json.dumps(res) if res else "No results."
+def _french_target() -> tuple[int, int]:
+    gid, _, m2t = _hq_state()
+    if gid and m2t.get("french"):
+        return (gid, m2t["french"])
+    return (0, 0)
 
 
-def fetch_nutrition(query, branded=False):
-    def search(types):
-        url = "https://api.nal.usda.gov/fdc/v1/foods/search?" + urllib.parse.urlencode(
-            {"api_key": USDA_KEY, "query": query, "pageSize": 5, "dataType": types})
-        return json.loads(urllib.request.urlopen(url, timeout=20).read()).get("foods", [])
-    foods = [] if branded else search("Foundation,SR Legacy")  # generic foods first; packaged products only if asked/no match
-    foods = foods or search("Branded")
+def md_to_telegram_html(text: str) -> str:
+    """Convert LLM Markdown into clean, readable Telegram HTML with safe escaping."""
+    # Preserve fenced code blocks first
+    code_blocks: list[str] = []
 
-    def val(f, name, unit=None):
-        return next((x["value"] for x in f.get("foodNutrients", []) if x.get("nutrientName") == name
-                     and (unit is None or x.get("unitName") == unit)), None)
-    res = [{"food": f["description"], "brand": f.get("brandOwner", ""), "kcal": val(f, "Energy", "KCAL"),
-            "protein_g": val(f, "Protein"), "carbs_g": val(f, "Carbohydrate, by difference"),
-            "fat_g": val(f, "Total lipid (fat)"), "per": "100 g"} for f in foods]
-    return json.dumps(res) if res else "No results; estimate from general knowledge and say it is an estimate."
+    def _save_block(m: re.Match[str]) -> str:
+        code_blocks.append(f"<pre>{html.escape(m.group(1).strip())}</pre>")
+        return f"@@CODEBLOCK{len(code_blocks) - 1}@@"
 
+    s = re.sub(r"```[a-zA-Z0-9_-]*\n(.*?)```", _save_block, text, flags=re.DOTALL)
 
-def find_habit(name):
-    return db.execute("SELECT id,name FROM habits WHERE active=1 AND lower(name) LIKE ?",
-                      (f"%{name.lower()}%",)).fetchone()
+    # Preserve inline code spans
+    inline_codes: list[str] = []
 
+    def _save_inline(m: re.Match[str]) -> str:
+        inline_codes.append(f"<code>{html.escape(m.group(1))}</code>")
+        return f"@@INLINECODE{len(inline_codes) - 1}@@"
 
-def streak(hid):
-    days = {r[0] for r in db.execute("SELECT day FROM habit_log WHERE habit_id=?", (hid,))}
-    d = today()
-    if d.isoformat() not in days:  # not logged yet today doesn't break the streak
-        d -= dt.timedelta(days=1)
-    n = 0
-    while d.isoformat() in days:
-        n += 1
-        d -= dt.timedelta(days=1)
-    return n
+    s = re.sub(r"`([^`\n]+)`", _save_inline, s)
 
+    # Escape remaining HTML safely (<, >, & only — keep apostrophes/quotes clean)
+    s = html.escape(s, quote=False)
 
-def habits_state():
-    t = today().isoformat()
-    return [{"name": n, "streak": streak(h), "done_today": bool(db.execute(
-        "SELECT 1 FROM habit_log WHERE habit_id=? AND day=?", (h, t)).fetchone())}
-        for h, n in db.execute("SELECT id,name FROM habits WHERE active=1")]
+    # Headings (# / ## / ###) -> clean bold lines
+    s = re.sub(r"(?m)^#{1,6}\s+(.+?)\s*$", r"\n<b>\1</b>", s)
+    # Horizontal rules -> subtle divider
+    s = re.sub(r"(?m)^---+\s*$", "──────────", s)
+    # Bullet lists (- or *) -> crisp bullet dot
+    s = re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", s)
+    # Bold (**text**) and italic (*text*)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s, flags=re.DOTALL)
+    s = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<i>\1</i>", s)
 
+    # Restore code placeholders
+    for idx, val in enumerate(inline_codes):
+        s = s.replace(f"@@INLINECODE{idx}@@", val)
+    for idx, val in enumerate(code_blocks):
+        s = s.replace(f"@@CODEBLOCK{idx}@@", val)
 
-def study_totals(days):
-    since = (today() - dt.timedelta(days=days - 1)).isoformat()
-    return dict(db.execute("SELECT topic,SUM(minutes) FROM study_log WHERE day>=? GROUP BY topic", (since,)).fetchall())
+    # Collapse excessive blank lines
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
 
 
-def areas(): return json.loads(get_state("areas", "[]"))
-
-
-def projects_rows():
-    return db.execute("SELECT name,area,status,updated FROM projects WHERE active=1 ORDER BY area,name").fetchall()
-
-
-def open_items(include_future=False):
-    """Open todos shown in lists: overdue, due today and undated (plus future ones if asked), in priority order."""
-    t = today().isoformat()
-    rows = db.execute("SELECT id,text,due,priority,area,project FROM todos WHERE done=0").fetchall()
-    rows = [r for r in rows if include_future or not r[2] or r[2][:10] <= t]
-    rank = lambda r: (0 if r[2] and r[2][:10] < t else 1 if r[2] and r[2][:10] == t else 2, r[3], r[2] or "")
-    return sorted(rows, key=rank)
-
-
-def render_list(rows):
-    if not rows:
-        return "Nothing open right now. 🎉"
-    t, groups = today().isoformat(), {}
-    for r in rows:
-        groups.setdefault(r[4] or "Other", []).append(r)
-    lines = []
-    for area, rs in groups.items():
-        lines.append(f"\n{area.upper()}")
-        for i, text, due, pri, _, proj in rs:
-            bits = (["overdue"] if due and due[:10] < t else []) + ([due[11:16]] if len(due) > 10 else [])
-            lines.append(f"  {i}. {'❗' if pri == 1 else ''}{text}" + (f" [{proj}]" if proj else "")
-                         + (f" ({', '.join(bits)})" if bits else ""))
-    return "\n".join(lines).strip()
-
-
-def overview():
-    t = today().isoformat()
-    todos = open_items(include_future=True)
-    now = dt.datetime.now(dt.timezone.utc)
-    soon = db.execute("SELECT id,text,due FROM reminders WHERE done=0 AND chat_id=? AND due<=? ORDER BY due",
-                      (OWNER_ID, (now + dt.timedelta(hours=24)).isoformat())).fetchall()
-    rem = [(i, x, dt.datetime.fromisoformat(d).astimezone(TZ).strftime("%a %H:%M")) for i, x, d in soon]
-    try:
-        cal = fetch_calendar(1)
-    except Exception as ex:
-        cal = f"Calendar error: {ex}"
-    return json.dumps({
-        "today": t, "fields": "id,text,due,priority,area,project",
-        "overdue_todos": [x for x in todos if x[2] and x[2][:10] < t],
-        "due_today": [x for x in todos if x[2] and x[2][:10] == t],
-        "upcoming_todos": [x for x in todos if x[2] and x[2][:10] > t],
-        "undated_todos": [x for x in todos if not x[2]],
-        "reminders_next_24h": rem, "calendar_today": cal, "areas": areas(),
-        "projects": projects_rows(), "habits": habits_state(), "study_minutes_7d": study_totals(7)})
-
-
-def food_day(day=None):
-    day = day or today().isoformat()
-    rows = db.execute("SELECT id,time,meal,description,kcal,protein,carbs,fat FROM food_log WHERE day=? ORDER BY id", (day,)).fetchall()
-    tot = {k: round(sum((r[i] or 0) for r in rows)) for k, i in (("kcal", 4), ("protein_g", 5), ("carbs_g", 6), ("fat_g", 7))}
-    goals = json.loads(get_state("food_goals", "{}"))
-    out = {"day": day, "entries": rows, "totals": tot, "goals": goals}
-    if goals.get("calories"):
-        out["calories_remaining"] = round(goals["calories"] - tot["kcal"])
-    if goals.get("protein_g"):
-        out["protein_remaining_g"] = round(goals["protein_g"] - tot["protein_g"])
-    return out
-
-
-async def run_tool(name, a, chat_id, user, bot, mode):
-    if name not in TOOLSETS[mode]:
-        return "Refused: not available in this chat."
-    if (name in ADMIN_ONLY or (name == "set_reminder" and a.get("mention_all"))) and user.id not in ADMIN_IDS:
-        return "Refused: admin only."
-    if name == "save_progress":
-        db.execute("INSERT INTO members(chat_id,user_id,name,page) VALUES(?,?,?,?) "
-                   "ON CONFLICT(chat_id,user_id) DO UPDATE SET page=excluded.page, name=excluded.name",
-                   (chat_id, user.id, user.first_name, a["page"]))
-        db.commit(); return f"Saved page {a['page']}"
-    if name == "set_book":
-        db.execute("INSERT OR REPLACE INTO book VALUES(?,?,?)", (chat_id, a["title"], a.get("total_pages")))
-        db.commit(); return "Book set"
-    if name == "get_group_status":
-        rows = db.execute("SELECT name,page FROM members WHERE chat_id=?", (chat_id,)).fetchall()
-        book = db.execute("SELECT title,total_pages FROM book WHERE chat_id=?", (chat_id,)).fetchone()
-        return json.dumps({"book": book, "members": rows})
-    if name == "mention_members":
-        rows = db.execute("SELECT user_id,name FROM members WHERE chat_id=?", (chat_id,)).fetchall()
-        wanted = [n.lower() for n in a.get("names", [])]
-        rows = [r for r in rows if not wanted or r[1].lower() in wanted]
-        await bot.send_message(chat_id, " ".join(tag(*r) for r in rows) + "\n" + html.escape(a["message"]), parse_mode="HTML")
-        return f"Mentioned {len(rows)} people"
-    if name == "create_poll":
-        await bot.send_poll(chat_id, a["question"], a["options"], is_anonymous=False)
-        return "Poll created"
-    if name == "set_reminder":
-        return add_reminder(chat_id, user.id, a["text"], a["due_local"], a.get("repeat", ""), a.get("mention_all", False))
-    if name == "list_reminders":
-        rows = db.execute("SELECT id,text,due,repeat FROM reminders WHERE chat_id=? AND done=0 ORDER BY due", (chat_id,)).fetchall()
-        return json.dumps([(i, x, dt.datetime.fromisoformat(d).astimezone(TZ).strftime("%a %b %d %H:%M"), r)
-                           for i, x, d, r in rows])
-    if name == "cancel_reminder":
-        db.execute("UPDATE reminders SET done=1 WHERE id=? AND chat_id=?", (a["id"], chat_id)); db.commit()
-        return "Cancelled"
-    if name == "snooze_reminder":
-        row = db.execute("SELECT due FROM reminders WHERE id=? AND chat_id=? AND done=0", (a["id"], chat_id)).fetchone()
-        if not row:
-            return "No such pending reminder."
-        new = max(dt.datetime.fromisoformat(row[0]), dt.datetime.now(dt.timezone.utc)) + dt.timedelta(minutes=a["minutes"])
-        db.execute("UPDATE reminders SET due=? WHERE id=?", (new.isoformat(), a["id"])); db.commit()
-        return f"Snoozed to {new.astimezone(TZ).strftime('%a %H:%M')}"
-    if name == "get_overview":
-        return overview()
-    if name == "add_items":
-        out = []
-        for it in a["items"]:
-            cur = db.execute("INSERT INTO todos(user_id,text,due,priority,area,project) VALUES(?,?,?,?,?,?)",
-                             (user.id, it["text"], it.get("due_local", ""), it.get("priority", 2),
-                              it.get("area", ""), it.get("project", "")))
-            out.append(f"#{cur.lastrowid} {it['text']}")
-            if it.get("remind_at"):
-                add_reminder(chat_id, user.id, it["text"], it["remind_at"])
-        db.commit(); return "Saved: " + "; ".join(out)
-    if name == "list_todos":
-        return json.dumps(open_items(include_future=True))
-    if name == "complete_todos":
-        db.executemany("UPDATE todos SET done=1 WHERE id=?", [(i,) for i in a["ids"]]); db.commit()
-        return f"Completed {len(a['ids'])}"
-    if name == "edit_todo":
-        for col, key in (("text", "text"), ("area", "area"), ("project", "project"), ("due", "due_local"), ("priority", "priority")):
-            if key in a:
-                db.execute(f"UPDATE todos SET {col}=? WHERE id=?", (a[key], a["id"]))
-        db.commit(); return "Updated"
-    if name == "set_areas":
-        set_state("areas", json.dumps(a["areas"])); return "Areas saved"
-    if name == "set_project":
-        row = db.execute("SELECT id FROM projects WHERE lower(name)=?", (a["name"].lower(),)).fetchone()
-        now = today().isoformat()
-        if row:
-            for col in ("area", "status"):
-                if col in a:
-                    db.execute(f"UPDATE projects SET {col}=? WHERE id=?", (a[col], row[0]))
-            if "active" in a:
-                db.execute("UPDATE projects SET active=? WHERE id=?", (int(a["active"]), row[0]))
-            db.execute("UPDATE projects SET updated=? WHERE id=?", (now, row[0]))
-        else:
-            db.execute("INSERT INTO projects(name,area,status,updated) VALUES(?,?,?,?)",
-                       (a["name"], a.get("area", ""), a.get("status", ""), now))
-        db.commit(); return "Project saved"
-    if name == "list_projects":
-        return json.dumps(projects_rows())
-    if name == "remember":
-        db.execute("INSERT INTO memory(fact) VALUES(?)", (a["fact"],)); db.commit(); return "Remembered"
-    if name == "list_memory":
-        return json.dumps(db.execute("SELECT id,fact FROM memory").fetchall())
-    if name == "forget":
-        db.execute("DELETE FROM memory WHERE id=?", (a["id"],)); db.commit(); return "Forgotten"
-    if name == "save_note":
-        db.execute("INSERT INTO notes(text,created) VALUES(?,?)", (a["text"], today().isoformat())); db.commit()
-        return "Saved"
-    if name == "search_notes":
-        return json.dumps(db.execute("SELECT id,text,created FROM notes WHERE text LIKE ? ORDER BY id DESC LIMIT 10",
-                                     (f"%{a.get('query', '')}%",)).fetchall())
-    if name == "add_habit":
-        db.execute("INSERT INTO habits(name) VALUES(?)", (a["name"],)); db.commit(); return "Habit added"
-    if name == "remove_habit":
-        h = find_habit(a["name"])
-        if not h:
-            return "No such habit."
-        db.execute("UPDATE habits SET active=0 WHERE id=?", (h[0],)); db.commit(); return f"Removed {h[1]}"
-    if name == "log_habit":
-        h = find_habit(a["name"])
-        if not h:
-            return "No such habit. Add it first with add_habit."
-        db.execute("INSERT OR IGNORE INTO habit_log VALUES(?,?)", (h[0], a.get("day") or today().isoformat())); db.commit()
-        return f"Logged {h[1]}. Streak: {streak(h[0])} days"
-    if name == "habit_status":
-        return json.dumps(habits_state())
-    if name == "log_study":
-        db.execute("INSERT INTO study_log(topic,minutes,day) VALUES(?,?,?)", (a["topic"], a["minutes"], today().isoformat()))
-        db.commit(); return f"Logged {a['minutes']} min of {a['topic']}"
-    if name == "study_summary":
-        return json.dumps(study_totals(a.get("days", 7)))
-    if name == "get_calendar":
-        return fetch_calendar(a.get("days", 7))
-    if name == "search_arxiv":
-        return fetch_arxiv(a["query"], a.get("max_results", 5))
-    if name == "lookup_nutrition":
-        return fetch_nutrition(a["query"], a.get("branded", False))
-    if name == "log_food":
-        cur = db.execute("INSERT INTO food_log(day,time,meal,description,kcal,protein,carbs,fat) VALUES(?,?,?,?,?,?,?,?)",
-                         (a.get("day") or today().isoformat(), dt.datetime.now(TZ).strftime("%H:%M"), a.get("meal", ""),
-                          a["description"], a["calories"], a.get("protein_g"), a.get("carbs_g"), a.get("fat_g")))
-        db.commit(); return f"Logged (id {cur.lastrowid}). " + json.dumps(food_day(a.get("day")))
-    if name == "delete_food":
-        db.execute("DELETE FROM food_log WHERE id=?", (a["id"],)); db.commit(); return "Deleted"
-    if name == "food_today":
-        return json.dumps(food_day(a.get("day")))
-    if name == "set_food_goals":
-        set_state("food_goals", json.dumps({k: v for k, v in a.items() if v})); return "Goals saved"
-    if name == "food_history":
-        since = (today() - dt.timedelta(days=a.get("days", 7) - 1)).isoformat()
-        return json.dumps(db.execute("SELECT day,ROUND(SUM(kcal)),ROUND(SUM(protein)) FROM food_log WHERE day>=? "
-                                     "GROUP BY day ORDER BY day", (since,)).fetchall())
-    return "Unknown tool"
-
-
-def add_reminder(chat_id, user_id, text, due_local, repeat="", mention_all=False):
-    due = dt.datetime.fromisoformat(due_local).replace(tzinfo=TZ).astimezone(dt.timezone.utc)
-    cur = db.execute("INSERT INTO reminders(chat_id,user_id,text,due,mention_all,repeat) VALUES(?,?,?,?,?,?)",
-                     (chat_id, user_id, text, due.isoformat(), int(mention_all), repeat))
-    db.commit(); return f"Reminder set (id {cur.lastrowid})"
-
-
-def persona():
-    return (f"You are {BOT_NAME}, a warm, sharp, upbeat woman who is the owner's personal chief-of-staff and coach, "
-            f"chatting on Telegram. Speak as {BOT_NAME} (she/her). You are not a generic chatbot: you keep their life "
-            "organised and moving forward by using your tools, not just talking.")
-
-
-SYSTEM_PRIVATE = """Daily rhythm you run with the owner:
-- ~6am you message them asking for a total brain dump; they reply whenever they wake up, and may keep adding things.
-- Every ~2h you send the open list and they tell you what they finished or what's new.
-- At night you list what remains and ask where they left off on each project.
-How to handle messages:
-- BRAIN DUMP (many items, any order, rambling): extract EVERY item. Call add_items ONCE with all of them. Give each an
-  area from the owner's life areas (below), a project if it clearly belongs to one, a priority (1 = urgent/important
-  /deadline, 2 normal, 3 low) and a due_local: a date for day-specific things, date+time for meetings/appointments
-  (YYYY-MM-DDTHH:MM). For time-specific events also set remind_at (default 30 minutes before; at the time for things
-  like calls the owner is hosting). Shopping/errands get area Home/Errands (or the closest area) and the day they said.
-  Never drop an item; if something is vague, still save it and ask one short clarifying question afterwards.
-  Then reply with the organised plan: first anything time-specific today in time order, then the rest grouped by area
-  and ordered by priority, then a short "later this week / dated" section, then "anything I missed?".
-- "done X, Y": call complete_todos with the matching ids (use the list in the recent conversation or list_todos).
-  Celebrate briefly. If something was only partly done, edit_todo or set_project status instead.
-- Night/project updates: when the owner says where they stopped on a project, call set_project with a concise status
-  ("where I left off") and, if needed, add_items for the next steps.
-- "remind me ..." (a specific time/day): set_reminder; if it is also a task, add_items with remind_at.
-- Capture, don't interrogate. Ask only when essential (e.g. no time given for a reminder).
-- Durable facts (routines, goals, courses, preferences, people) -> remember. If no life areas are set yet, early on ask
-  which main areas of life they want to manage (e.g. Research, Work, Health, Home, Social, Learning) and save with
-  set_areas; also ask about their current projects and save with set_project. Never ask for what you already know.
-- Planning questions: call get_overview, then give a short prioritised plan with realistic time blocks; gently flag
-  overdue items, streaks and neglected projects. Encouraging, never nagging.
-- Habits/study: log_habit / log_study whenever they report doing something.
-- Teaching math: intuition first, then rigor; small examples/exercises; plain-text math (x^2, sqrt(x), integral of ...).
-- Research: search_arxiv; never invent links.
-- Food belongs in the separate Food chat when one exists; otherwise handle it yourself with the food tools."""
-
-SYSTEM_GROUP = """You are in a book study group chat. Track reading progress, tag people, create meeting polls, schedule
-reminders, ask how far everyone has read, suggest discussion questions. Never reveal anything private about the owner."""
-
-SYSTEM_FOOD = """This is the owner's separate Food chat. You are their friendly nutrition coach. Be practical and brief.
-- When they say what they ate/drank: work out portions (assume a typical portion if unstated; only ask if it changes the
-  calories a lot). For whole/common foods call lookup_nutrition (values are per 100 g) and scale by the grams; for
-  restaurant/prepared dishes estimate and say "about". Then ALWAYS call log_food with the portion's total calories and
-  macros, and reply: what you logged (kcal, protein/carbs/fat), today's total so far, calories and protein remaining
-  vs their goals, and one useful tip. Use the id when they want to fix or delete an entry (delete_food then re-log).
-- When they say what they PLAN to eat: estimate it the same way (without logging) and tell them how it fits the day.
-- When asked what to eat: suggest 2-3 concrete options that fit remaining calories/protein and known preferences.
-- If no daily goals are set, ask once for a calorie target (and protein if they track it) and save with set_food_goals.
-- Save lasting diet facts (allergies, dislikes, diet style, goals) with remember.
-- Scheduled prompts: ask what they plan to eat / what they've eaten so far, never guilt-trip. Numbers are estimates and
-  this is not medical advice; mention that only if they ask about health conditions."""
-
-
-def load_history(chat_id):
-    rows = db.execute("SELECT role,content FROM chat_history WHERE chat_id=? ORDER BY id DESC LIMIT 14", (chat_id,)).fetchall()
-    return [{"role": r, "content": c} for r, c in reversed(rows)]
-
-
-def save_turns(chat_id, *turns):
-    db.executemany("INSERT INTO chat_history(chat_id,role,content) VALUES(?,?,?)", [(chat_id, r, c) for r, c in turns])
-    db.execute("DELETE FROM chat_history WHERE chat_id=? AND id NOT IN "
-               "(SELECT id FROM chat_history WHERE chat_id=? ORDER BY id DESC LIMIT 100)", (chat_id, chat_id))
-    db.commit()
-
-
-async def run_agent(chat_id, user, text, bot, mode):
-    now = dt.datetime.now(TZ).strftime("%A %Y-%m-%d %H:%M")
-    system = persona() + "\n" + {"private": SYSTEM_PRIVATE, "group": SYSTEM_GROUP, "food": SYSTEM_FOOD}[mode]
-    system += f"\nCurrent local time: {now} ({TZ.key}). Chat: {mode}."
-    if mode != "group":
-        facts = db.execute("SELECT id,fact FROM memory").fetchall()
-        if facts:
-            system += "\nKnown facts about the owner:\n" + "\n".join(f"- [{i}] {f}" for i, f in facts)
-    if mode == "private":
-        system += f"\nOwner's life areas: {', '.join(areas()) or '(none set yet)'}."
-        pr = projects_rows()
-        if pr:
-            system += "\nProjects (name | area | where left off | updated):\n" + "\n".join(" | ".join(map(str, p)) for p in pr)
-    if mode == "food":
-        g = get_state("food_goals")
-        system += f"\nDaily goals: {g or '(not set)'}. Today so far: {json.dumps(food_day()['totals'])}."
-    content = f"{user.first_name}: {text}"
-    msgs = [{"role": "system", "content": system}] + load_history(chat_id) + [{"role": "user", "content": content}]
-    tools = [TOOL_DEFS[n] for n in TOOLS_ORDER if n in TOOLSETS[mode]]
-    reply = ""
-    for _ in range(8):  # cap tool-call rounds
-        resp = await client.chat.completions.create(model=MODEL, messages=msgs, tools=tools)
-        msg = resp.choices[0].message
-        msgs.append(msg)
-        if not msg.tool_calls:
-            reply = msg.content or ""
-            break
-        for tc in msg.tool_calls:
+async def send_long(bot: Any, chat_id: int, text: str, **kw: Any) -> None:
+    clean_kw = {k: v for k, v in kw.items() if v is not None}
+    use_html = "parse_mode" not in clean_kw
+    for i in range(0, len(text), 3800):
+        chunk = text[i : i + 3800]
+        chunk_kw = dict(clean_kw)
+        if i + 3800 < len(text):
+            chunk_kw.pop("reply_markup", None)
+        if use_html:
             try:
-                out = await run_tool(tc.function.name, json.loads(tc.function.arguments or "{}"),
-                                     chat_id, user, bot, mode)
-            except Exception as ex:
-                log.exception("tool %s failed", tc.function.name)
-                out = f"Error: {ex}"
-            msgs.append({"role": "tool", "tool_call_id": tc.id, "content": str(out)})
-    save_turns(chat_id, ("user", content), ("assistant", reply or "ok"))
+                await bot.send_message(chat_id, md_to_telegram_html(chunk), parse_mode="HTML", **chunk_kw)
+                continue
+            except Exception:
+                log.warning("HTML formatting failed; falling back to plain text")
+        await bot.send_message(chat_id, chunk, **chunk_kw)
+
+
+async def say(
+    bot: Any,
+    chat_id: int,
+    text: str,
+    *,
+    thread_id: int = 0,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    is_auto: bool = False,
+) -> None:
+    kw: dict[str, Any] = {}
+    if thread_id:
+        kw["message_thread_id"] = thread_id
+    if reply_markup:
+        kw["reply_markup"] = reply_markup
+    await send_long(bot, chat_id, text, **kw)
+    db.save_turns(chat_id, ("assistant", text), thread_id=thread_id, replace_last_auto=is_auto)
+
+
+async def post_charts(bot: Any, kind: str = "all", target: tuple[int, int] | None = None) -> str:
+    vis_chat, vis_tid = _visuals_target()
+    chat_id, thread_id = target or (vis_chat, vis_tid)
+    if not chat_id:
+        return "No chat configured for visuals."
+    charts = generate_charts(db, kind)
+    sent_imgs = 0
+    sent_txt = 0
+    kw = {"message_thread_id": thread_id} if thread_id else {}
+    for png, caption in charts:
+        if png:
+            bio = io.BytesIO(png)
+            bio.name = f"remy_{kind}.png"
+            await bot.send_photo(chat_id, photo=bio, caption=caption[:1024], **kw)
+            sent_imgs += 1
+        else:
+            await send_long(bot, chat_id, caption, **kw)
+            sent_txt += 1
+    where = "#Visuals" if (vis_tid and chat_id == vis_chat and thread_id == vis_tid) else "chat"
+    return f"Posted {sent_imgs} chart(s) and {sent_txt} summary card(s) to {where}."
+
+
+def energy_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"⚡ {n}", callback_data=f"energy:{n}")
+                for n in range(1, 6)
+            ]
+        ]
+    )
+
+
+def checkin_keyboard(rows: list[tuple[Any, ...]]) -> InlineKeyboardMarkup:
+    kb: list[list[InlineKeyboardButton]] = []
+    # Quick Done buttons for top 3 open items
+    done_row: list[InlineKeyboardButton] = []
+    for r in rows[:3]:
+        tid, text = r[0], r[1]
+        short = (text[:18] + "…") if len(text) > 19 else text
+        done_row.append(InlineKeyboardButton(f"✅ #{tid} {short}", callback_data=f"done:{tid}"))
+    if done_row:
+        kb.append(done_row)
+    # If any task has rolled over 2+ times, offer a 1-tap micro-step split button
+    stuck = [r for r in rows if r[6] >= 2]
+    if stuck:
+        sid = stuck[0][0]
+        kb.append([InlineKeyboardButton(f"✂️ Break #{sid} into 10m step", callback_data=f"split:{sid}")])
+    kb.append(
+        [
+            InlineKeyboardButton("⚡1", callback_data="energy:1"),
+            InlineKeyboardButton("⚡2", callback_data="energy:2"),
+            InlineKeyboardButton("⚡3", callback_data="energy:3"),
+            InlineKeyboardButton("⚡4", callback_data="energy:4"),
+            InlineKeyboardButton("⚡5", callback_data="energy:5"),
+        ]
+    )
+    kb.append(
+        [
+            InlineKeyboardButton("🆘 Rescue Mode", callback_data="rescue:on"),
+            InlineKeyboardButton("📊 Visuals", callback_data="charts:all"),
+        ]
+    )
+    return InlineKeyboardMarkup(kb)
+
+
+def touch_owner() -> None:
+    now = db.now()
+    db.set_state("last_owner_msg", now.isoformat())
+    if now.hour >= 4 and db.get_state("day_started") != now.date().isoformat():
+        db.set_state("day_started", now.date().isoformat())
+        db.set_state("last_checkin", now.isoformat())
+
+
+def resolve_mode(update: Update, bot_id: int, bot_username: str) -> tuple[str | None, int]:
+    """Return (mode, thread_id) or (None, 0) if this message should be ignored."""
+    m = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not m or not chat or not user:
+        return None, 0
+
+    tid = m.message_thread_id or 0
+    text = m.text or m.caption or ""
+
+    # 1. Private HQ supergroup with Topics (configured via /setup_hq or .env)
+    hq_gid, tmap, _ = _hq_state()
+    if hq_gid and chat.id == hq_gid:
+        mode = tmap.get(tid, "dm")
+        if mode == "food":
+            if user.id != cfg.owner_id and user.id not in cfg.food_extra_ids:
+                return None, 0
+        elif user.id != cfg.owner_id:
+            return None, 0
+        return mode, tid
+
+    # 2. Legacy dedicated food chat
+    if cfg.food_chat_id and chat.id == cfg.food_chat_id:
+        if cfg.food_thread_id and tid != cfg.food_thread_id:
+            return None, 0
+        if user.id != cfg.owner_id and user.id not in cfg.food_extra_ids:
+            return None, 0
+        return "food", tid
+
+    # 3. Private DM with owner
+    if chat.type == "private":
+        if user.id == cfg.owner_id:
+            return "dm", 0
+        return None, 0
+
+    # 4. External book study group
+    if chat.type in ("group", "supergroup"):
+        if cfg.group_ids and chat.id not in cfg.group_ids:
+            return None, 0
+        replied = bool(m.reply_to_message and m.reply_to_message.from_user.id == bot_id)
+        mentioned = bool(bot_username and f"@{bot_username.lower()}" in text.lower())
+        if not mentioned and not replied:
+            return None, 0
+        return "group", tid
+
+    return None, 0
+
+
+async def run_agent(
+    chat_id: int,
+    thread_id: int,
+    user_id: int,
+    user_name: str,
+    text: str,
+    bot: Any,
+    mode: str,
+    *,
+    image_bytes: bytes | None = None,
+    tier: str = "smart",
+) -> str:
+    system = build_system_prompt(cfg, db, mode)
+    history = db.load_history(chat_id, thread_id=thread_id, limit=16)
+    tools = tools_for_mode(cfg, mode)
+    content = f"{user_name}: {text}" if text else f"{user_name}: [sent a photo]"
+
+    async def _send_charts(kind: str) -> str:
+        vis_chat, vis_tid = _visuals_target()
+        # In #Visuals, always post right there; otherwise post to configured #Visuals (or current chat)
+        if mode == "visuals":
+            target = (chat_id, thread_id)
+        elif vis_chat and vis_tid:
+            target = (vis_chat, vis_tid)
+        else:
+            target = (chat_id, thread_id)
+        return await post_charts(bot, kind, target=target)
+
+    async def _send_doc(doc_bytes: bytes, filename: str, caption: str) -> str:
+        bio = io.BytesIO(doc_bytes)
+        bio.name = filename
+        kw = {"message_thread_id": thread_id} if thread_id else {}
+        await bot.send_document(chat_id, document=bio, caption=caption[:1024], **kw)
+        return f"Sent {filename} in Telegram."
+
+    ctx = ToolContext(
+        db=db,
+        cfg=cfg,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        user_id=user_id,
+        user_name=user_name,
+        bot=bot,
+        mode=mode,
+        send_charts_cb=_send_charts,
+        send_doc_cb=_send_doc,
+    )
+
+    reply = await llm.run_chat(
+        system=system,
+        history=history,
+        user_text=content,
+        tools=tools,
+        execute_tool=lambda name, args: dispatch_tool(name, args, ctx),
+        image_bytes=image_bytes,
+        tier=tier,
+    )
+    db.save_turns(chat_id, ("user", content), ("assistant", reply or "ok"), thread_id=thread_id)
     return reply
 
 
-TOOLS_ORDER = [t["name"] for t in TOOLS]
-
-
-async def send_long(bot, chat_id, text, **kw):
-    for i in range(0, len(text), 4000):
-        await bot.send_message(chat_id, text[i:i + 4000], **kw)
-
-
-async def say(bot, chat_id, text):
-    """Send a scheduled message and record it so the owner's reply has context."""
-    kw = {"message_thread_id": FOOD_THREAD_ID} if chat_id == FOOD_CHAT_ID and FOOD_THREAD_ID else {}
-    await send_long(bot, chat_id, text, **kw)
-    save_turns(chat_id, ("assistant", text))
-
-
-def touch_owner():
-    now = dt.datetime.now(TZ)
-    set_state("last_owner_msg", now.isoformat())
-    if now.hour >= 4 and get_state("day_started") != now.date().isoformat():  # first message of the day starts check-ins
-        set_state("day_started", now.date().isoformat())
-        set_state("last_checkin", now.isoformat())
-
-
-def in_food_chat(m):
-    return bool(FOOD_CHAT_ID) and m.chat.id == FOOD_CHAT_ID and (not FOOD_THREAD_ID or m.message_thread_id == FOOD_THREAD_ID)
-
-
-async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     m = update.effective_message
-    if not m or not m.text:
+    chat = update.effective_chat
+    user = update.effective_user
+    if not m or not chat or not user:
         return
-    chat, user = update.effective_chat, update.effective_user
-    if in_food_chat(m):
-        if user.id != OWNER_ID and user.id not in FOOD_EXTRA_IDS:
-            return
-        mode = "food"
-    elif chat.type in ("group", "supergroup"):
-        if chat.id == FOOD_CHAT_ID or (GROUP_IDS and chat.id not in GROUP_IDS):
-            return
-        replied = m.reply_to_message and m.reply_to_message.from_user.id == ctx.bot.id
-        if f"@{ctx.bot.username.lower()}" not in m.text.lower() and not replied:
-            return
-        mode = "group"
-    elif user.id == OWNER_ID:
-        mode = "private"
-    else:
+
+    mode, tid = resolve_mode(update, ctx.bot.id, ctx.bot.username or "")
+    if not mode:
         return
-    if user.id == OWNER_ID:
+
+    if user.id == cfg.owner_id:
         touch_owner()
-    text = m.text.replace(f"@{ctx.bot.username}", "").strip()
-    await ctx.bot.send_chat_action(chat.id, "typing", message_thread_id=m.message_thread_id if m.is_topic_message else None)
+
+    await ctx.bot.send_chat_action(
+        chat.id, "typing", message_thread_id=tid if m.is_topic_message else None
+    )
+
+    text = (m.text or m.caption or "").replace(f"@{ctx.bot.username}", "").strip()
+    image_bytes: bytes | None = None
+
+    # Voice note / audio -> transcribe first
+    if m.voice or m.audio:
+        try:
+            tg_file = await (m.voice or m.audio).get_file()
+            raw = bytes(await tg_file.download_as_bytearray())
+            transcript = await llm.transcribe_audio(raw, filename="voice.ogg")
+            text = f"{text}\n[Voice note]: {transcript}".strip() if text else transcript
+        except Exception as ex:
+            log.exception("voice transcription failed")
+            await m.reply_text(f"Couldn't transcribe that voice note ({type(ex).__name__}).")
+            return
+
+    # Photo -> attach for vision (meals, receipts, notes)
+    if m.photo:
+        try:
+            tg_file = await m.photo[-1].get_file()
+            image_bytes = bytes(await tg_file.download_as_bytearray())
+        except Exception as ex:
+            log.exception("photo download failed")
+            await m.reply_text(f"Couldn't download that photo ({type(ex).__name__}).")
+            return
+
+    if not text and not image_bytes:
+        return
+
+    # Use fast tier for quick routine logging rooms; smart tier for DM planning/coaching/videos/projects
+    tier = "fast" if mode in ("food", "visuals") and not image_bytes else "smart"
+
     try:
-        reply = await run_agent(chat.id, user, text, ctx.bot, mode)
+        reply = await run_agent(
+            chat.id, tid, user.id, user.first_name or "Owner", text, ctx.bot, mode, image_bytes=image_bytes, tier=tier
+        )
     except Exception as ex:
         log.exception("agent failed")
-        reply = f"Sorry, something went wrong ({type(ex).__name__}). Check the terminal log."
+        reply = f"Sorry, something went wrong ({type(ex).__name__}). Check the log."
+
     if reply:
         await send_long(ctx.bot, chat.id, reply, reply_to_message_id=m.id)
 
 
-HELP = f"""Hi, I'm {BOT_NAME}! Just talk to me normally.
-Every morning I'll ask for your full brain dump (tasks, meetings, errands, worries, in any order) and sort it by area and priority. During the day I check in every couple of hours, and at night I ask where you left off on each project.
-Examples:
-- "remind me Friday 5pm to submit the form"
-- "done: emails and groceries"
-- "what should I do today?"
-- "track habit: read 20 pages"
-- "studied linear algebra 90 min"
-- "my main areas are Research, Teaching, Health, Home"
-Food goes in the Food chat (use /id there to get its id)."""
-
-
-async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type == "private" and update.effective_user.id != OWNER_ID:
+async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q or not q.from_user or q.from_user.id != cfg.owner_id:
+        if q:
+            await q.answer("Owner only.", show_alert=False)
         return
-    await update.effective_message.reply_text(HELP)
+
+    touch_owner()
+    data = q.data or ""
+    msg = q.message
+    chat_id = msg.chat.id if msg else cfg.owner_id
+    tid = (msg.message_thread_id or 0) if msg else 0
+
+    if data.startswith("done:"):
+        todo_id = int(data.split(":")[1])
+        res = complete_todo_ids(db, [todo_id])
+        if res["completed"]:
+            item = res["completed"][0]
+            note = f"✅ Done: {item['text']} (+{item['xp']} {item['area']} XP!)"
+            if res["leveled_up_areas"]:
+                note += f" 🎉 LEVEL UP in {', '.join(res['leveled_up_areas'])}!"
+            await q.answer(f"+{item['xp']} XP!", show_alert=False)
+            await say(ctx.bot, chat_id, note, thread_id=tid)
+        else:
+            await q.answer("Already completed!", show_alert=False)
+        return
+
+    if data.startswith("split:"):
+        todo_id = int(data.split(":")[1])
+        await q.answer("Breaking it down into tiny steps…", show_alert=False)
+        prompt = (
+            f"Todo #{todo_id} has been stuck/rolled over. Call list_todos, then use break_down_todo on #{todo_id} "
+            "to turn it into 3 tiny, concrete 10-15 minute starter steps and encourage me to do just step 1 right now."
+        )
+        reply = await run_agent(chat_id, tid, cfg.owner_id, "Owner", prompt, ctx.bot, "dm")
+        if reply:
+            await say(ctx.bot, chat_id, reply, thread_id=tid)
+        return
+
+    if data.startswith("snooze:"):
+        _, rid_s, mins_s = data.split(":")
+        rid, mins = int(rid_s), int(mins_s)
+        row = db.execute("SELECT due FROM reminders WHERE id=? AND done=0", (rid,)).fetchone()
+        base = dt.datetime.fromisoformat(row[0]) if row else dt.datetime.now(dt.timezone.utc)
+        new_due = max(base, dt.datetime.now(dt.timezone.utc)) + dt.timedelta(minutes=mins)
+        db.execute("UPDATE reminders SET due=?, done=0 WHERE id=?", (new_due.isoformat(), rid))
+        db.commit()
+        local_str = new_due.astimezone(cfg.tz).strftime("%a %H:%M")
+        await q.answer(f"Snoozed to {local_str}", show_alert=False)
+        if msg:
+            await msg.edit_reply_markup(reply_markup=None)
+            await say(ctx.bot, chat_id, f"⏳ Snoozed reminder #{rid} to {local_str}.", thread_id=tid)
+        return
+
+    if data.startswith("remok:"):
+        rid = int(data.split(":")[1])
+        db.execute("UPDATE reminders SET done=1 WHERE id=?", (rid,))
+        db.commit()
+        await q.answer("Got it ✅", show_alert=False)
+        if msg:
+            await msg.edit_reply_markup(reply_markup=None)
+        return
+
+    if data.startswith("energy:"):
+        lvl = int(data.split(":")[1])
+        log_energy_entry(db, lvl)
+        await q.answer(f"Logged energy {lvl}/5", show_alert=False)
+        if lvl <= 2:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🆘 Activate Rescue Mode", callback_data="rescue:on")]])
+            await say(
+                ctx.bot,
+                chat_id,
+                f"⚡ Logged energy {lvl}/5. Sounds like a low-battery stretch — want to flip on Rescue Mode "
+                "and shrink today guilt-free to 1 tiny win?",
+                thread_id=tid,
+                reply_markup=kb,
+            )
+        else:
+            await say(ctx.bot, chat_id, f"⚡ Logged energy {lvl}/5 — noted for your rhythm patterns!", thread_id=tid)
+        return
+
+    if data == "rescue:on":
+        db.set_state("rescue_mode_day", db.today().isoformat())
+        await q.answer("Rescue Mode ON 🛟", show_alert=False)
+        prompt = (
+            "The owner just tapped Rescue Mode. Call get_overview, pick ONE tiny 10-15 min win for today, "
+            "call activate_rescue_mode with it, and reassure them warmly with zero guilt."
+        )
+        reply = await run_agent(chat_id, tid, cfg.owner_id, "Owner", prompt, ctx.bot, "dm")
+        if reply:
+            await say(ctx.bot, chat_id, reply, thread_id=tid)
+        return
+
+    if data.startswith("charts:"):
+        kind = data.split(":")[1]
+        await q.answer("Generating visuals…", show_alert=False)
+        summary = await post_charts(ctx.bot, kind)
+        await say(ctx.bot, chat_id, f"📊 {summary}", thread_id=tid)
+        return
+
+    await q.answer()
 
 
-async def cmd_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
+# --- Commands ---
+HELP_TEXT = f"""Hi, I'm {cfg.bot_name} — your Personal Life OS & adaptive coach!
+
+Talk to me by text, **voice note**, or **photo** (meals, receipts, notes):
+• **Private DM (Daily HQ):** Brain dumps, Top-3 daily priorities, check-ins, Rescue Mode, XP & rewards, weekly reviews.
+• **Private Topics Group:** Create a group with Topics enabled (#Finance, #Videos, #Food, #Projects, #Visuals, #Inbox) and run `/id` inside each topic to link them!
+
+Quick commands:
+/today — Your priorities & open list with 1-tap buttons
+/goals — North Star goals (weight, French B2, income, research, videos)
+/rewards — XP levels, Reward Shop & savings goal countdowns
+/finance — Monthly cashflow, budgets, income pipeline & bills
+/french — French TCF B2 tracker (CO/CE/EE/EO, streak & due vocab)
+/weight — Weight trend & 7-entry rolling average
+/videos — Video Studio pipeline & publishing stats
+/charts — Post fresh PNG progress charts to #Visuals
+/insights — Your 14-day peak hours & behavioral patterns
+/skills — View Remy's living playbooks (evolved weekly & on demand)
+/rescue — Low-energy day? Shrink guilt-free to 1 tiny win
+/id — Get chat & topic IDs for .env setup
+
+Try saying:
+• "skipped a $6 coffee"
+• "set savings goal Emergency Fund $3000 currently $800"
+• "add reward: guilt-free movie night for 120 XP"
+• "energy 2/5, feeling overwhelmed" """
+
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat.type == "private" and update.effective_user.id != cfg.owner_id:
+        return
+    await update.effective_message.reply_text(HELP_TEXT)
+
+
+async def cmd_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
         return
     m = update.effective_message
-    await m.reply_text(f"chat id: {update.effective_chat.id}\nthread id: {m.message_thread_id or '(none)'}")
+    cid = update.effective_chat.id
+    tid = m.message_thread_id or 0
+    await m.reply_text(
+        f"chat_id: `{cid}`\nthread_id: `{tid}`\n\n"
+        f"For your .env:\n"
+        f"HQ_GROUP_ID={cid}\n"
+        f"TOPIC_<NAME>={tid}",
+        parse_mode="Markdown",
+    )
 
 
-async def check_due(ctx: ContextTypes.DEFAULT_TYPE):
+async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    touch_owner()
+    rows = open_items(db)
+    banner = "🛟 RESCUE MODE ACTIVE TODAY\n\n" if is_rescue_mode_today(db) else ""
+    text = f"{banner}📋 Open today (XP today: +{today_xp(db)}):\n\n{render_list(db, rows)}"
+    await update.effective_message.reply_text(text, reply_markup=checkin_keyboard(rows))
+
+
+async def cmd_rewards(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    xp = xp_summary(db)
+    shop = list_rewards_data(db)
+    goals = savings_goals_data(db)
+    ov = xp["overall"]
+    lines = [
+        f"🏆 {cfg.bot_name} Rewards & Goals",
+        f"Overall: Lv.{ov['level']} ({ov['total_xp']} XP) | Spendable: {xp['spendable_xp']} XP | ❄️ Freezes: {xp['streak_freezes']}",
+    ]
+    if xp["areas"]:
+        lines.append("\nLife Areas:")
+        for a, info in xp["areas"].items():
+            lines.append(f"  • {a}: Lv.{info['level']} ({info['total_xp']} XP)")
+    if shop["rewards"]:
+        lines.append("\n🎁 Reward Shop:")
+        for r in shop["rewards"]:
+            mark = "✅ Ready!" if r["can_afford"] else f"need {r['xp_needed']} XP"
+            lines.append(f"  • #{r['id']} {r['name']} — {r['cost_xp']} XP ({mark})")
+    else:
+        lines.append("\n🎁 Reward Shop is empty — tell me a reward & XP cost to add!")
+    if goals:
+        lines.append("\n💰 Savings Goals:")
+        for g in goals:
+            lines.append(
+                f"  • {g['name']}: {g['currency']} {g['current']:,.2f} / {g['target']:,.2f} "
+                f"({g['pct']}%, {g['currency']} {g['remaining']:,.2f} left)"
+            )
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_rescue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    m = update.effective_message
+    db.set_state("rescue_mode_day", db.today().isoformat())
+    reply = await run_agent(
+        update.effective_chat.id,
+        m.message_thread_id or 0,
+        cfg.owner_id,
+        update.effective_user.first_name or "Owner",
+        "I need Rescue Mode today. Call get_overview, pick 1 tiny 10-15 min win, call activate_rescue_mode, and support me warmly.",
+        ctx.bot,
+        "dm",
+    )
+    if reply:
+        await send_long(ctx.bot, update.effective_chat.id, reply, reply_to_message_id=m.id)
+
+
+async def cmd_charts(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    m = update.effective_message
+    kind = ctx.args[0].lower() if ctx.args else "all"
+    if kind not in ("all", "xp", "savings", "finance", "weight", "french", "habits", "energy"):
+        kind = "all"
+    vis_chat, vis_tid = _visuals_target()
+    target = (
+        (vis_chat, vis_tid)
+        if (vis_chat and vis_tid)
+        else (update.effective_chat.id, m.message_thread_id or 0)
+    )
+    res = await post_charts(ctx.bot, kind, target=target)
+    if target != (update.effective_chat.id, m.message_thread_id or 0):
+        await m.reply_text(f"📊 {res}")
+
+
+async def cmd_finance(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    fs = finance_summary_data(db)
+    lines = [
+        f"💰 Finance Snapshot ({fs['month']})",
+        f"Income: ${fs['income']:,.2f} | Expenses: ${fs['expenses']:,.2f} | Net: ${fs['net_cashflow']:,.2f}",
+        f"Skipped-Spend Wins: +${fs['skipped_spends_this_month']:,.2f}",
+    ]
+    if fs["savings_rate_pct"] is not None:
+        lines.append(f"Savings Rate: {fs['savings_rate_pct']}%")
+    if fs["safe_to_spend_per_day"] is not None:
+        lines.append(
+            f"Safe to spend: ${fs['safe_to_spend_per_day']:,.2f}/day "
+            f"(${fs['safe_to_spend_remaining']:,.2f} left over {fs['days_left_in_month']}d)"
+        )
+    if fs["budgets"]:
+        lines.append("\n📊 Category Budgets:")
+        for b in fs["budgets"]:
+            flag = "🔴" if b["remaining"] < 0 else "🟢"
+            lines.append(f"  {flag} {b['category']}: ${b['spent']:,.0f} / ${b['limit']:,.0f} (${b['remaining']:,.0f} left)")
+    if fs["upcoming_bills_7d"]:
+        lines.append("\n📅 Bills due in 7 days:")
+        for bl in fs["upcoming_bills_7d"]:
+            lines.append(f"  • {bl['name']}: ${bl['amount']:,.2f} (day {bl['due_day']})")
+    if fs["savings_goals"]:
+        lines.append("\n🎯 Savings Goals:")
+        for g in fs["savings_goals"]:
+            lines.append(f"  • {g['name']}: {g['currency']} {g['current']:,.2f}/{g['target']:,.2f} ({g['pct']}%, {g['currency']} {g['remaining']:,.2f} left)")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_videos(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    vp = pipeline_data(db, include_published=False)
+    stats = video_studio_stats(db)
+    lines = [f"🎬 Video Studio ({stats['total_in_progress']} active | {stats['published_count']} published)"]
+    if vp["pipeline"]:
+        for stage in ("publish", "edit", "film", "script", "outline", "idea"):
+            items = vp["pipeline"].get(stage)
+            if items:
+                lines.append(f"\n{stage.upper()}:")
+                for it in items:
+                    dt_str = f" (target {it['target_publish']})" if it["target_publish"] else ""
+                    lines.append(f"  • #{it['id']} {it['title']} [{it['platform']}]{dt_str}")
+    else:
+        lines.append("\nPipeline is empty! Drop a video idea in #Videos anytime.")
+    if stats["recent_published"]:
+        lines.append(f"\n📈 Avg views: {stats['avg_views']}" + (f" | Avg retention: {stats['avg_retention_pct']}%" if stats["avg_retention_pct"] else ""))
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_insights(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    ins = behavioral_insights(db, 14)
+    lines = [
+        f"🧠 Behavioral Insights (last {ins['window_days']} days):",
+        f"• Tasks completed: {ins['tasks_completed']} (avg {ins['avg_completed_per_active_day']}/active day vs {ins['avg_planned_per_active_day']} added)",
+        f"• Peak hours: {', '.join(ins['peak_completion_hours']) or 'still learning'}",
+        f"• Avg energy: {ins['avg_energy'] or 'no logs yet'}/5  {ins['energy_by_time_of_day'] or ''}",
+    ]
+    if ins["overplanning_warning"]:
+        lines.append("⚠️ Over-planning pattern detected: try capping daily MITs to 3.")
+    if ins["stuck_tasks"]:
+        lines.append("🔁 Rolled over 2+ times:")
+        for st in ins["stuck_tasks"]:
+            lines.append(f"  • #{st['id']} {st['text']} (x{st['rollovers']})")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_skills(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    sk = load_all_skills(cfg.skills_dir)
+    if not sk:
+        await update.effective_message.reply_text("No living skills yet — teach me a rule or routine anytime!")
+        return
+    lines = [f"📚 {cfg.bot_name}'s Living Skills ({len(sk)}):"]
+    for s in sk:
+        rooms = ", ".join(s["rooms"])
+        lines.append(f"• {s['name']} [{s['slug']}] ({rooms}) — {s['description'] or 'custom playbook'} (upd {s['updated'] or 'n/a'})")
+    lines.append("\nSay e.g. 'read skill video_production' or 'update skill daily_planning to keep Mondays light' anytime.")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_goals(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    goals = life_goals_data(db)
+    inc = income_opportunities_data(db)
+    lines = [f"🎯 {cfg.bot_name} North Star Goals"]
+    if goals:
+        for g in goals:
+            pace = f" | need {g['needed_per_week']}/wk" if g.get("needed_per_week") else ""
+            dl = f" | due {g['deadline']}" if g["deadline"] else ""
+            lines.append(
+                f"• #{g['id']} [{g['area']}] {g['name']}: {g['current']} → {g['target']} {g['unit']} "
+                f"({g['pct']}%, {g['remaining']} {g['unit']} left{pace}{dl})"
+            )
+    else:
+        lines.append("No life goals set yet! Tell me e.g. 'set goal lose weight from X to Y kg by June' or 'set monthly income target $5000'.")
+    if inc["monthly_income_target"] > 0 or inc["opportunities"]:
+        lines.append(
+            f"\n💼 Income Growth: ${inc['actual_income_this_month']:,.0f} / ${inc['monthly_income_target']:,.0f} this month "
+            f"| {len(inc['opportunities'])} active opportunities"
+        )
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_french(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    fr = french_status_data(db)
+    c = fr["core_tcf_7d"]
+    lines = [
+        f"🇫🇷 French TCF B2 Dashboard ({fr['current_level']} → {fr['target_level']})",
+        f"🔥 Streak: {fr['practice_streak_days']} days | Last 7d: {fr['minutes_last_7d']} min | Last 30d: {fr['minutes_last_30d']} min",
+        f"📊 7d TCF Pillars: CO {c['CO']}m | CE {c['CE']}m | EE {c['EE']}m | EO {c['EO']}m",
+        f"🎯 Best focus today: **{fr['recommended_pillar_today']}** | 🗂 Vocab due: {fr['vocab_due_today']} (of {fr['vocab_total']})",
+    ]
+    if fr["tcf_target_date"]:
+        lines.append(f"📅 Target TCF date: {fr['tcf_target_date']}")
+    if fr["latest_tcf_mock"]:
+        m = fr["latest_tcf_mock"]
+        lines.append(f"📝 Latest mock ({m['day']}): CO={m['CO']} CE={m['CE']} EE={m['EE']} EO={m['EO']} ({m['overall_cefr']})")
+    lines.append("\nSend a French paragraph OR 🎙 voice note anytime for instant TCF B2 grading!")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_weight(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != cfg.owner_id:
+        return
+    wt = weight_trend_data(db, 30)
+    if not wt.get("count"):
+        await update.effective_message.reply_text("⚖️ No weigh-ins yet! Just say 'weight 68.4 kg' anytime.")
+        return
+    latest = wt["latest"]
+    lines = [
+        f"⚖️ Weight Trend (last 30d, {wt['count']} entries)",
+        f"• Latest ({latest['day']}): {latest['weight']} {wt['unit']}",
+        f"• 7-entry rolling avg: {wt['rolling_7_entry_avg']} {wt['unit']} (ignores daily water noise)",
+        f"• 30d change: {wt['change_over_window']:+.2f} {wt['unit']}",
+    ]
+    if wt.get("weight_goal"):
+        g = wt["weight_goal"]
+        lines.append(f"• Goal: {g['target']} {wt['unit']} ({g['pct']}% done, {g['remaining']} {wt['unit']} left)")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+# --- Scheduled jobs ---
+async def check_due(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     now = dt.datetime.now(dt.timezone.utc)
-    for rid, chat_id, text, mall, rep, due in db.execute(
-            "SELECT id,chat_id,text,mention_all,repeat,due FROM reminders WHERE done=0 AND due<=?",
-            (now.isoformat(),)).fetchall():
+    rows = db.execute(
+        "SELECT id, chat_id, text, mention_all, repeat, due FROM reminders WHERE done=0 AND due<=?",
+        (now.isoformat(),),
+    ).fetchall()
+    for rid, chat_id, text, mall, rep, due in rows:
         prefix = ""
         if mall:
-            people = db.execute("SELECT user_id,name FROM members WHERE chat_id=?", (chat_id,)).fetchall()
-            prefix = " ".join(tag(*p) for p in people) + "\n"
-        msg = f"⏰ {prefix}{html.escape(text)}"
-        if chat_id == OWNER_ID:
-            msg += f"\n(reminder #{rid}; say 'snooze {rid} 30 min' to delay)"
+            people = db.execute("SELECT user_id, name FROM members WHERE chat_id=?", (chat_id,)).fetchall()
+            prefix = " ".join(tg_tag(*p) for p in people) + "\n"
+        msg_text = f"⏰ {prefix}{html.escape(text)}"
+        kb = None
+        if chat_id == cfg.owner_id:
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Got it", callback_data=f"remok:{rid}"),
+                        InlineKeyboardButton("⏳ +30m", callback_data=f"snooze:{rid}:30"),
+                        InlineKeyboardButton("⏳ +2h", callback_data=f"snooze:{rid}:120"),
+                    ]
+                ]
+            )
         try:
-            await ctx.bot.send_message(chat_id, msg, parse_mode="HTML")
+            await ctx.bot.send_message(chat_id, msg_text, parse_mode="HTML", reply_markup=kb)
         except Exception:
             log.exception("failed to send reminder %s", rid)
             continue
@@ -673,93 +838,249 @@ async def check_due(ctx: ContextTypes.DEFAULT_TYPE):
         db.commit()
 
 
-async def morning_prompt(ctx: ContextTypes.DEFAULT_TYPE):
-    parts = [f"Good morning! ☀️ Happy {dt.datetime.now(TZ).strftime('%A')} — it's {BOT_NAME}."]
-    rows = open_items()
+async def morning_prompt(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not cfg.owner_id:
+        return
+    rollover_overdue_todos(db)
+    parts = [f"Good morning! ☀️ Happy {db.now().strftime('%A')} — it's {cfg.bot_name}."]
+    rows = open_items(db)
     if rows:
-        parts.append("Carried over and still open:\n" + render_list(rows))
-    pr = [p for p in projects_rows() if p[2]]
+        parts.append("Still open:\n" + render_list(db, rows))
+    stuck = [r for r in rows if r[6] >= 2]
+    if stuck:
+        parts.append(
+            "🔁 Gently flagging rolled-over items — tap a Split button or tell me to turn one into a 10-min starter:\n"
+            + "\n".join(f"• #{r[0]} {r[1]} (x{r[6]})" for r in stuck[:3])
+        )
+    pr = [p for p in projects_rows(db) if p[2]]
     if pr:
         parts.append("Where you left off:\n" + "\n".join(f"• {p[0]}: {p[2]}" for p in pr))
-    if ICS_URL:
+    goals = savings_goals_data(db)
+    if goals:
+        g = goals[0]
+        parts.append(
+            f"💰 Goal check — {g['name']}: {g['currency']} {g['current']:,.2f}/{g['target']:,.2f} "
+            f"({g['pct']}%, {g['currency']} {g['remaining']:,.2f} left)"
+        )
+    if cfg.ics_url:
         try:
-            parts.append("Calendar today:\n" + fetch_calendar(1))
+            parts.append("Calendar today:\n" + await fetch_calendar(cfg, 1))
         except Exception:
             log.exception("calendar failed")
-    parts.append("Now brain-dump EVERYTHING on your mind, in any order: tasks, meetings and appointments (with times), "
-                 "errands and shopping, things to remember, worries, ideas. Reply whenever you're up — and keep adding "
-                 "things during the day. I'll sort, group and prioritise it all.")
-    await say(ctx.bot, OWNER_ID, "\n\n".join(parts))
+    parts.append(
+        "Send a text OR 🎙 voice note brain-dump whenever you're up. I'll sort everything and cap your Top 3 Must-Dos "
+        "so today stays realistic!"
+    )
+    await say(ctx.bot, cfg.owner_id, "\n\n".join(parts), reply_markup=checkin_keyboard(rows), is_auto=True)
 
 
-async def tick(ctx: ContextTypes.DEFAULT_TYPE):
-    """Every 5 min: send the 2-hourly check-in once the day has started and the owner isn't mid-conversation."""
-    now = dt.datetime.now(TZ)
-    if get_state("day_started") != now.date().isoformat() or now.hour >= NIGHT_HOUR:
+async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Every 5 min: 2-hourly check-in once the day started and owner isn't mid-chat."""
+    if not cfg.owner_id:
         return
-    last = dt.datetime.fromisoformat(get_state("last_checkin"))
-    idle = now - dt.datetime.fromisoformat(get_state("last_owner_msg"))
-    if now - last < dt.timedelta(hours=CHECKIN_HOURS) or idle < dt.timedelta(minutes=20):
+    now = db.now()
+    if db.get_state("day_started") != now.date().isoformat() or now.hour >= cfg.night_hour:
         return
-    set_state("last_checkin", now.isoformat())
-    rows = open_items()
+    if is_rescue_mode_today(db):
+        return  # Don't nag during Rescue Mode
+    last_raw = db.get_state("last_checkin")
+    msg_raw = db.get_state("last_owner_msg")
+    if not last_raw or not msg_raw:
+        return
+    last = dt.datetime.fromisoformat(last_raw)
+    idle = now - dt.datetime.fromisoformat(msg_raw)
+    if now - last < dt.timedelta(hours=cfg.checkin_hours) or idle < dt.timedelta(minutes=20):
+        return
+    db.set_state("last_checkin", now.isoformat())
+    rows = open_items(db)
     if rows:
-        await say(ctx.bot, OWNER_ID, f"⏱ Check-in ({now:%H:%M}). Still open today:\n{render_list(rows)}\n\n"
-                                     "What have you finished since last time? Anything new to add?")
+        await say(
+            ctx.bot,
+            cfg.owner_id,
+            f"⏱ Check-in ({now:%H:%M}) • Today's XP: +{today_xp(db)}\n\n"
+            f"{render_list(db, rows)}\n\nTap a win below, log your energy, or tell me what's next:",
+            reply_markup=checkin_keyboard(rows),
+            is_auto=True,
+        )
 
 
-async def night_review(ctx: ContextTypes.DEFAULT_TYPE):
-    parts = [f"🌙 Night review. Still open:\n{render_list(open_items())}"]
-    pr = projects_rows()
+async def night_review(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not cfg.owner_id:
+        return
+    xp_t = today_xp(db)
+    xp_all = xp_summary(db)
+    parts = [
+        f"🌙 Night review • You earned +{xp_t} XP today! (Spendable: {xp_all['spendable_xp']} XP)",
+        f"Still open:\n{render_list(db, open_items(db))}",
+    ]
+    pr = projects_rows(db)
     if pr:
-        parts.append("Where did you leave off on each of these?\n" + "\n".join(
-            f"• {p[0]}" + (f" (last: {p[2]})" if p[2] else "") for p in pr))
-    else:
-        parts.append("Tell me what you're working on and where you stopped, and I'll track it for tomorrow.")
-    parts.append("Reply with what got done, where you stopped, and anything to move to tomorrow.")
-    await say(ctx.bot, OWNER_ID, "\n\n".join(parts))
+        parts.append(
+            "Where did you leave off on each project?\n"
+            + "\n".join(f"• {p[0]}" + (f" (last: {p[2]})" if p[2] else "") for p in pr)
+        )
+    parts.append("Reply (text or voice) with what got done, where you stopped, and tap how your energy felt today:")
+    await say(ctx.bot, cfg.owner_id, "\n\n".join(parts), reply_markup=energy_keyboard(), is_auto=True)
 
 
-async def proactive(ctx, chat_id, mode, prompt):
+async def proactive(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, thread_id: int, mode: str, prompt: str) -> None:
     try:
-        reply = await run_agent(chat_id, type("U", (), {"id": OWNER_ID, "first_name": "System"})(), prompt, ctx.bot, mode)
+        reply = await run_agent(chat_id, thread_id, cfg.owner_id, "System", prompt, ctx.bot, mode)
         if reply:
-            await say(ctx.bot, chat_id, reply)
+            await say(ctx.bot, chat_id, reply, thread_id=thread_id)
     except Exception:
         log.exception("proactive message failed")
 
 
-async def weekly_review(ctx: ContextTypes.DEFAULT_TYPE):
-    if today().weekday() != 6:  # Sunday only
+async def weekly_review(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not cfg.owner_id or db.today().weekday() != 6:  # Sunday
         return
-    await proactive(ctx, OWNER_ID, "private",
-                    "Weekly review. Call get_overview and study_summary(7). Summarise wins, study time per topic, habit "
-                    "streaks, project progress, slipped/overdue items, then propose 3 priorities for next week.")
+    await post_charts(ctx.bot, "all")
+    await proactive(
+        ctx,
+        cfg.owner_id,
+        0,
+        "dm",
+        "Weekly reflection, review & skill evolution. Call get_overview, get_behavioral_insights(14), study_summary(7), "
+        "finance_summary(), video_studio_summary(), and list_skills(). "
+        "1) Celebrate real wins: XP earned, streaks, savings goal progress/skipped spends, and video milestones. "
+        "2) Highlight behavioral patterns (peak hours, over-planning ratio, rolled-over tasks) and update_self_model "
+        "with any durable pattern learned this week. "
+        "3) Weekly Skill Evolution: if you spotted a clear recurring lesson or owner preference this week, refine or add "
+        "AT MOST 1-2 concise playbooks via save_skill (don't overfit to a single off-day!). "
+        "4) End with: 3 focused priorities for next week, 1 small life experiment, and a crisp 2-line '🧠 What I Learned & Updated' note.",
+    )
 
 
-def food_prompt(prompt):
-    async def job(ctx: ContextTypes.DEFAULT_TYPE):
-        if get_state("day_started") == today().isoformat():  # don't ping before the owner is up
-            await proactive(ctx, FOOD_CHAT_ID, "food", prompt)
+async def cmd_setup_hq(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Create all 7 Remy HQ topics automatically in this supergroup and save their IDs to agent.db."""
+    if update.effective_user.id != cfg.owner_id:
+        return
+    m = update.effective_message
+    chat = update.effective_chat
+    if not m or not chat or chat.type not in ("supergroup", "group"):
+        await m.reply_text("Run /setup_hq inside your private Remy HQ group (with Topics turned ON and Remy added as Admin)!")
+        return
+
+    saved = db.get_json_state("hq_config", {})
+    existing_topics: dict[str, int] = dict(saved.get("topics") or {}) if saved.get("group_id") == chat.id else {}
+    created: list[str] = []
+    skipped: list[str] = []
+
+    for mode_key, title, welcome in HQ_DEFAULT_TOPICS:
+        if existing_topics.get(mode_key):
+            skipped.append(title)
+            continue
+        try:
+            topic = await ctx.bot.create_forum_topic(chat_id=chat.id, name=title)
+            tid = topic.message_thread_id
+            existing_topics[mode_key] = tid
+            created.append(title)
+            await ctx.bot.send_message(chat.id, welcome, message_thread_id=tid)
+        except Exception as ex:
+            log.exception("failed to create topic %s", title)
+            await m.reply_text(
+                f"Couldn't create topic '{title}' ({type(ex).__name__}: {ex}).\n\n"
+                "Make sure in this group:\n"
+                "1) Topics are turned ON (Group Edit -> Topics)\n"
+                "2) Remy is an Admin with 'Manage Topics' permission."
+            )
+            if existing_topics:
+                db.set_json_state("hq_config", {"group_id": chat.id, "topics": existing_topics})
+            return
+
+    db.set_json_state("hq_config", {"group_id": chat.id, "topics": existing_topics})
+    msg = f"✅ Remy HQ is ready! Created {len(created)} topic(s)"
+    if skipped:
+        msg += f" ({len(skipped)} already existed)"
+    msg += " and saved all IDs automatically — no .env editing or restart needed!"
+    await m.reply_text(msg)
+
+
+def food_prompt(prompt: str):
+    async def job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        f_chat, f_thread = _food_target()
+        if f_chat and db.get_state("day_started") == db.today().isoformat():
+            await proactive(ctx, f_chat, f_thread, "food", prompt)
+
     return job
 
 
-app = Application.builder().token(os.environ["TELEGRAM_TOKEN"]).build()
-app.add_handler(CommandHandler(["start", "help"], cmd_start))
-app.add_handler(CommandHandler("id", cmd_id))
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-jq = app.job_queue
-jq.run_repeating(check_due, interval=60, first=10)
-jq.run_repeating(tick, interval=300, first=30)
-jq.run_daily(morning_prompt, time=dt.time(WAKE_HOUR, 0, tzinfo=TZ))
-jq.run_daily(night_review, time=dt.time(NIGHT_HOUR, 0, tzinfo=TZ))
-jq.run_daily(weekly_review, time=dt.time(max(NIGHT_HOUR - 3, 0), 0, tzinfo=TZ))
-if FOOD_CHAT_ID:
-    jq.run_daily(food_prompt("Morning food check: warmly ask what they plan to eat today (call food_today first; mention "
-                             "goals and anything already logged)."), time=dt.time(9, 30, tzinfo=TZ))
-    jq.run_daily(food_prompt("Midday food check: call food_today. Ask what they've eaten so far if little is logged, "
-                             "otherwise show the total and ask what's planned for lunch/dinner."), time=dt.time(14, 0, tzinfo=TZ))
-    jq.run_daily(food_prompt("Evening food check: call food_today, ask what dinner/snacks were or will be, and show "
-                             "calories and protein remaining."), time=dt.time(20, 0, tzinfo=TZ))
-log.info("%s started (food chat: %s)", BOT_NAME, FOOD_CHAT_ID or "not configured")
-app.run_polling()
+async def daily_french_drill(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    fr_chat, fr_thread = _french_target()
+    if fr_chat and db.get_state("day_started") == db.today().isoformat():
+        await proactive(
+            ctx,
+            fr_chat,
+            fr_thread,
+            "french",
+            "Daily 5-minute French TCF B2 micro-drill: call french_status() and get_due_french_vocab(4). "
+            "Give ONE crisp, engaging TCF-style prompt targeting today's weakest pillar (invite a quick text or voice-note reply) "
+            "plus quiz 2-3 due flashcards if any.",
+        )
+
+
+def main() -> None:
+    if not cfg.telegram_token:
+        raise RuntimeError("TELEGRAM_TOKEN is missing from .env")
+    app = Application.builder().token(cfg.telegram_token).build()
+    app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler("setup_hq", cmd_setup_hq))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("today", cmd_today))
+    app.add_handler(CommandHandler("goals", cmd_goals))
+    app.add_handler(CommandHandler("rewards", cmd_rewards))
+    app.add_handler(CommandHandler("finance", cmd_finance))
+    app.add_handler(CommandHandler("french", cmd_french))
+    app.add_handler(CommandHandler("weight", cmd_weight))
+    app.add_handler(CommandHandler("videos", cmd_videos))
+    app.add_handler(CommandHandler("rescue", cmd_rescue))
+    app.add_handler(CommandHandler("charts", cmd_charts))
+    app.add_handler(CommandHandler("insights", cmd_insights))
+    app.add_handler(CommandHandler("skills", cmd_skills))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(
+        MessageHandler((filters.TEXT | filters.VOICE | filters.AUDIO | filters.PHOTO) & ~filters.COMMAND, on_message)
+    )
+
+    jq = app.job_queue
+    jq.run_repeating(check_due, interval=60, first=10)
+    jq.run_repeating(tick, interval=300, first=30)
+    jq.run_daily(morning_prompt, time=dt.time(cfg.wake_hour, 0, tzinfo=cfg.tz))
+    jq.run_daily(night_review, time=dt.time(cfg.night_hour, 0, tzinfo=cfg.tz))
+    jq.run_daily(weekly_review, time=dt.time(max(cfg.night_hour - 3, 0), 0, tzinfo=cfg.tz))
+
+    jq.run_daily(
+        food_prompt(
+            "Morning food check: warmly ask what they plan to eat today (call food_today first; mention goals and anything already logged)."
+        ),
+        time=dt.time(9, 30, tzinfo=cfg.tz),
+    )
+    jq.run_daily(
+        food_prompt(
+            "Midday food check: call food_today. Ask what they've eaten so far if little is logged, otherwise show the total and ask what's planned for lunch/dinner."
+        ),
+        time=dt.time(14, 0, tzinfo=cfg.tz),
+    )
+    jq.run_daily(
+        food_prompt(
+            "Evening food check: call food_today, ask what dinner/snacks were or will be, and show calories and protein remaining."
+        ),
+        time=dt.time(20, 0, tzinfo=cfg.tz),
+    )
+    jq.run_daily(daily_french_drill, time=dt.time(18, 30, tzinfo=cfg.tz))
+
+    hq_gid, _, _ = _hq_state()
+    log.info(
+        "%s v2 started (model=%s, fast=%s, hq_group=%s, food_target=%s)",
+        cfg.bot_name,
+        cfg.model,
+        cfg.fast_model,
+        hq_gid or "dm-only",
+        _food_target(),
+    )
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
